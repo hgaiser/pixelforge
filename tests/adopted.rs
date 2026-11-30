@@ -213,7 +213,7 @@ fn decode_on_a_vulkan_1_1_device() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// The owner given to an adopted context lives as long as the context's last
-/// clone, and a held queue lock covers a call pixelforge does not make itself.
+/// clone, and locking all its queues covers a device-wide wait.
 #[test]
 #[ignore = "requires a Vulkan Video device"]
 fn an_adopted_context_keeps_its_device_owner() -> Result<(), Box<dyn std::error::Error>> {
@@ -249,7 +249,7 @@ fn an_adopted_context_keeps_its_device_owner() -> Result<(), Box<dyn std::error:
 
     let queue = clone.transfer_queue();
     {
-        let _held = clone.lock_queue(queue);
+        let _held = clone.lock_all_queues();
         unsafe { app.device.device_wait_idle()? };
     }
     // The guard is gone, so the context's own queue calls run again.

@@ -173,6 +173,8 @@ impl VideoContextBuilder {
     /// holding a clone of it, such as a decoded frame. Pass what keeps your
     /// instance and device alive (an `Arc` of your renderer's device, say), and
     /// they cannot be destroyed under resources pixelforge still has on them.
+    /// The owner must not hold this context or a clone of it. That reference
+    /// cycle would keep both the context and its owner alive indefinitely.
     /// Ignored by a context that creates its own device.
     pub fn with_device_owner(mut self, owner: impl Send + Sync + 'static) -> Self {
         self.device_owner = Some(Box::new(owner));
@@ -702,6 +704,12 @@ fn check_decode_support(
     }
 }
 
+/// Holds one or more queue locks until the guard is dropped.
+#[must_use]
+pub struct QueueGuard<'a> {
+    _guards: Vec<std::sync::MutexGuard<'a, ()>>,
+}
+
 /// One lock for each distinct queue the context uses.
 ///
 /// A `VkQueue` is externally synchronized: two threads may not submit to it at
@@ -742,6 +750,17 @@ impl QueueLocks {
         mutex
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn lock_all(&self) -> QueueGuard<'_> {
+        let guards = self
+            .locks
+            .iter()
+            .map(|(_, mutex)| mutex)
+            .chain(std::iter::once(&self.other))
+            .map(|mutex| mutex.lock().unwrap_or_else(|p| p.into_inner()))
+            .collect();
+        QueueGuard { _guards: guards }
     }
 }
 
@@ -841,15 +860,28 @@ impl VideoContext {
     }
 
     /// Hold one of this context's queues for a call that [`submit`](Self::submit)
-    /// and its siblings do not cover, such as `vkQueuePresentKHR` or a
-    /// `vkDeviceWaitIdle` before replacing a swapchain. No pixelforge
+    /// and its siblings do not cover, such as `vkQueuePresentKHR`. No pixelforge
     /// submission or queue wait runs on `queue` until the guard is dropped.
+    /// For device-wide calls, use [`Self::lock_all_queues`].
     ///
-    /// Lock each queue once, and do not call this context's submit or wait
-    /// methods for `queue` on the same thread while holding its guard: the
-    /// lock is not reentrant.
-    pub fn lock_queue(&self, queue: vk::Queue) -> std::sync::MutexGuard<'_, ()> {
-        self.inner.queue_locks.lock(queue)
+    /// The lock is not reentrant. While holding the guard, do not take another
+    /// queue guard from this context or call its submit or wait methods for
+    /// `queue` on the same thread.
+    pub fn lock_queue(&self, queue: vk::Queue) -> QueueGuard<'_> {
+        QueueGuard {
+            _guards: vec![self.inner.queue_locks.lock(queue)],
+        }
+    }
+
+    /// Hold all of this context's queues for a device-wide call such as
+    /// `vkDeviceWaitIdle` before replacing a swapchain. The caller must also
+    /// keep any queues it manages outside this context out of use during the call.
+    ///
+    /// The locks are not reentrant. Do not call this while holding another
+    /// queue guard from this context, or call this context's submit or wait
+    /// methods on the same thread while holding the returned guard.
+    pub fn lock_all_queues(&self) -> QueueGuard<'_> {
+        self.inner.queue_locks.lock_all()
     }
 
     /// `vkQueueSubmit` on one of this context's queues, under the queue's lock.
