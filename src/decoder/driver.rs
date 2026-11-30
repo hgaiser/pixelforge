@@ -291,9 +291,10 @@ impl<C: CodecDecoder> DecoderApi for StreamDecoder<C> {
 
 impl<C: CodecDecoder> Drop for StreamDecoder<C> {
     fn drop(&mut self) {
-        // The reorder pool's images must be freed while the codec's
-        // `DecoderCommon` (and its device) is still alive. Fields drop after
-        // this, so the codec goes afterwards.
-        self.reorder.destroy(self.codec.common());
+        // Buffered pictures may be copy targets of work still in flight, and
+        // dropping `reorder` can free those pool images. Drain first, so that
+        // nothing depends on the order the fields drop in. This also catches a
+        // copy that an error left submitted but not yet handed off.
+        self.codec.common_mut().pipeline.drain_submitted();
     }
 }
