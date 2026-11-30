@@ -124,7 +124,11 @@ impl SlotPins {
 /// Dropping the frame drops this, which returns the storage to the decoder.
 #[derive(Debug)]
 pub(crate) enum FramePin {
+    /// A copy in the frame pool. Holds the image, so the frame stays valid
+    /// after the decoder is dropped. The pool reuses the image once it holds
+    /// the only reference, and the last owner destroys it.
     Pool {
+        // Never read: it exists to keep the image alive.
         #[allow(dead_code)]
         image: Arc<DpbImage>,
     },
@@ -191,8 +195,8 @@ impl FramePool {
             .map(|s| s.picture_format)
             .expect("session active while decoding");
 
-        let matching = self.images.iter().position(|p| {
-            Arc::strong_count(&p.storage) == 1
+        let matching = self.images.iter_mut().position(|p| {
+            Arc::get_mut(&mut p.storage).is_some()
                 && p.coded_width == picture.coded_width
                 && p.coded_height == picture.coded_height
                 && p.format == format
@@ -223,8 +227,8 @@ impl FramePool {
         // Reuse a free-but-mismatched image if one exists, else grow the pool.
         if let Some(i) = self
             .images
-            .iter()
-            .position(|p| Arc::strong_count(&p.storage) == 1)
+            .iter_mut()
+            .position(|p| Arc::get_mut(&mut p.storage).is_some())
         {
             common.pipeline.wait_all_free();
             self.images[i] = slot;
@@ -555,7 +559,7 @@ mod tests {
     fn pooled_frame_outlives_decoder() -> Result<()> {
         use crate::{Codec, DecodeConfig, Decoder, FramePoll, VideoContextBuilder, YuvDownloader};
 
-        let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+        crate::test_logging::init();
         let context = VideoContextBuilder::new()
             .require_decode(Codec::H264)
             .enable_validation(std::env::var_os("PIXELFORGE_VALIDATION").is_some())

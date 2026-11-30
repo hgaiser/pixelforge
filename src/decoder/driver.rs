@@ -74,7 +74,6 @@ pub(crate) enum Decoded {
 
 /// Drives a [`CodecDecoder`].
 pub(crate) struct StreamDecoder<C: CodecDecoder> {
-    // Dropped first to drain in-flight copies before the reorder pool releases its images.
     codec: C,
 
     /// Display-order reordering, which holds pictures by pinning their DPB
@@ -287,5 +286,15 @@ impl<C: CodecDecoder> DecoderApi for StreamDecoder<C> {
             .session
             .as_ref()
             .map(|s| s.picture_format)
+    }
+}
+
+impl<C: CodecDecoder> Drop for StreamDecoder<C> {
+    fn drop(&mut self) {
+        // Buffered pictures may be copy targets of work still in flight, and
+        // dropping `reorder` can free those pool images. Drain first, so that
+        // nothing depends on the order the fields drop in. This also catches a
+        // copy that an error left submitted but not yet handed off.
+        self.codec.common_mut().pipeline.drain_submitted();
     }
 }

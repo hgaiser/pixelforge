@@ -444,6 +444,9 @@
 #[cfg(test)]
 extern crate self as pixelforge;
 
+#[cfg(test)]
+mod test_logging;
+
 pub mod converter;
 pub mod decoder;
 pub mod encoder;
