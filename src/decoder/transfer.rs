@@ -24,8 +24,10 @@ impl DecoderCommon {
     /// transfer queue, because a dedicated video decode queue need not support
     /// transfer operations, and waits on the decode's timeline value rather than
     /// a fence. A semaphore wait makes the decode's writes available and
-    /// visible, so `NONE` remains a correct source scope, and the DPB image is
-    /// created with concurrent sharing between the two families so no ownership
+    /// visible, but a layout transition must also be ordered in execution, so
+    /// the barriers use `COPY`, the semaphores' stage: each transition then
+    /// comes after the wait and before the signal. The DPB image is created
+    /// with concurrent sharing between the two families so no ownership
     /// transfer is needed.
     ///
     /// The source's layout is restored afterward so a DPB image stays usable as
