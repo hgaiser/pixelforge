@@ -212,6 +212,54 @@ fn decode_on_a_vulkan_1_1_device() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// The owner given to an adopted context lives as long as the context's last
+/// clone, and a held queue lock covers a call pixelforge does not make itself.
+#[test]
+#[ignore = "requires a Vulkan Video device"]
+fn an_adopted_context_keeps_its_device_owner() -> Result<(), Box<dyn std::error::Error>> {
+    common::init_logging();
+    let own = VideoContextBuilder::new()
+        .enable_validation(validation_requested())
+        .require_decode(Codec::H264)
+        .build()?;
+    let (entry, instance) = instance_1_1()?;
+    let builder = VideoContextBuilder::new().require_decode(Codec::H264);
+    let physical_device = same_gpu(&instance, &own);
+    drop(own);
+    let reqs = builder.device_requirements(&entry, &instance, physical_device)?;
+    let app = std::sync::Arc::new(create_app_device(entry, instance, physical_device, &reqs)?);
+
+    let mut builder = builder
+        .with_decode_queue(spare(&app, reqs.queues.decode.unwrap()))
+        .with_transfer_queue(spare(&app, reqs.queues.transfer))
+        .with_compute_queue(spare(&app, reqs.queues.compute))
+        .with_device_owner(app.clone());
+    if reqs.unified_image_layouts {
+        builder = builder.declare_unified_image_layouts();
+    }
+    let context = builder.build_from_existing(
+        app.entry.clone(),
+        app.instance.clone(),
+        app.physical_device,
+        app.device.clone(),
+    )?;
+    let clone = context.clone();
+    drop(context);
+    assert_eq!(std::sync::Arc::strong_count(&app), 2);
+
+    let queue = clone.transfer_queue();
+    {
+        let _held = clone.lock_queue(queue);
+        unsafe { app.device.device_wait_idle()? };
+    }
+    // The guard is gone, so the context's own queue calls run again.
+    unsafe { clone.wait_queue_idle(queue)? };
+
+    drop(clone);
+    assert_eq!(std::sync::Arc::strong_count(&app), 1);
+    Ok(())
+}
+
 const ENCODE_WIDTH: u32 = 320;
 const ENCODE_HEIGHT: u32 = 240;
 const ENCODE_FRAMES: u32 = 8;

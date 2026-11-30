@@ -67,6 +67,7 @@ pub struct VideoContextBuilder {
     /// that adopts a caller's device assumes they were not enabled.
     unified_image_layouts: Option<bool>,
     queues: QueueOverrides,
+    device_owner: Option<Box<dyn Send + Sync>>,
 }
 
 impl Default for VideoContextBuilder {
@@ -86,6 +87,7 @@ impl VideoContextBuilder {
             required_decode_codecs: Vec::new(),
             unified_image_layouts: None,
             queues: QueueOverrides::default(),
+            device_owner: None,
         }
     }
 
@@ -164,6 +166,16 @@ impl VideoContextBuilder {
     /// and [`Self::build_on`].
     pub fn with_compute_queue(mut self, queue: DeviceQueue) -> Self {
         self.queues.compute = Some(queue);
+        self
+    }
+
+    /// Keep `owner` alive for as long as the adopted context and anything
+    /// holding a clone of it, such as a decoded frame. Pass what keeps your
+    /// instance and device alive (an `Arc` of your renderer's device, say), and
+    /// they cannot be destroyed under resources pixelforge still has on them.
+    /// Ignored by a context that creates its own device.
+    pub fn with_device_owner(mut self, owner: impl Send + Sync + 'static) -> Self {
+        self.device_owner = Some(Box::new(owner));
         self
     }
 
@@ -773,6 +785,9 @@ struct VideoContextInner {
     /// instance. A context adopted from a caller's device borrows them and
     /// destroys neither.
     owns_device: bool,
+    /// What the caller asked to keep alive with an adopted context. Dropped
+    /// after `Drop for VideoContextInner` has released everything on the device.
+    _device_owner: Option<Box<dyn Send + Sync>>,
     /// Semaphores whose owners are gone but which a submission may still be
     /// waiting on, destroyed with the context. See
     /// [`VideoContext::retire_semaphore`].
@@ -823,6 +838,18 @@ impl VideoContext {
     /// Get the Vulkan device.
     pub fn device(&self) -> &ash::Device {
         &self.inner.device
+    }
+
+    /// Hold one of this context's queues for a call that [`submit`](Self::submit)
+    /// and its siblings do not cover, such as `vkQueuePresentKHR` or a
+    /// `vkDeviceWaitIdle` before replacing a swapchain. No pixelforge
+    /// submission or queue wait runs on `queue` until the guard is dropped.
+    ///
+    /// Lock each queue once, and do not call this context's submit or wait
+    /// methods for `queue` on the same thread while holding its guard: the
+    /// lock is not reentrant.
+    pub fn lock_queue(&self, queue: vk::Queue) -> std::sync::MutexGuard<'_, ()> {
+        self.inner.queue_locks.lock(queue)
     }
 
     /// `vkQueueSubmit` on one of this context's queues, under the queue's lock.
@@ -1667,6 +1694,7 @@ impl VideoContext {
                 has_unified_image_layouts: has_unified_layouts,
                 external,
                 owns_device: true,
+                _device_owner: None,
                 retired_semaphores: Default::default(),
                 _instance: Some(owner.clone()),
             }),
