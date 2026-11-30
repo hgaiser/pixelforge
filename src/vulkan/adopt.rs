@@ -470,6 +470,7 @@ impl VideoContextBuilder {
                 has_unified_image_layouts: declared_unified_image_layouts,
                 external: encode_plan.map(|e| e.external).unwrap_or_default(),
                 owns_device: false,
+                _device_owner: self.device_owner,
                 retired_semaphores: Default::default(),
                 // The caller owns the instance; reporting is theirs to set up.
                 _instance: None,
