@@ -104,6 +104,37 @@ fn bgra_frame() -> Vec<u8> {
     out
 }
 
+/// Check Cb and Cr of the planar 4:4:4 frame `yuv`, converted from [`bgra_frame`] to
+/// full-range BT.709, against the same maths on the CPU. One code value of slack: the GPU may
+/// order and fuse the float operations differently.
+fn check_444_chroma(yuv: &[u8], format: PyroWavePlaneFormat) {
+    let sample = format.sample_size();
+    let pixels = (WIDTH * HEIGHT) as usize;
+    let code = |plane: usize, i: usize| -> f64 {
+        let at = (plane * pixels + i) * sample;
+        match sample {
+            // 10-bit samples sit in the top bits of 16.
+            2 => f64::from(u16::from_le_bytes([yuv[at], yuv[at + 1]]) >> 6),
+            _ => f64::from(yuv[at]),
+        }
+    };
+    let max = if sample == 2 { 1023.0 } else { 255.0 };
+    let bgra = bgra_frame();
+    let mut worst = 0f64;
+    for (i, px) in bgra.as_chunks::<4>().0.iter().enumerate() {
+        let [b, g, r] = [px[0], px[1], px[2]].map(|v| f64::from(v) / 255.0);
+        let cb = (0.5 - 0.1146 * r - 0.3854 * g + 0.5 * b).clamp(0.0, 1.0);
+        let cr = (0.5 + 0.5 * r - 0.4542 * g - 0.0458 * b).clamp(0.0, 1.0);
+        worst = worst
+            .max((code(1, i) - (cb * max).round()).abs())
+            .max((code(2, i) - (cr * max).round()).abs());
+    }
+    assert!(
+        worst <= 1.0,
+        "{format:?}: the converter's 4:4:4 chroma is {worst} code values off the model"
+    );
+}
+
 /// Encode the planar frame `yuv` with a YUV encoder of `config`.
 fn encode_by_planes(
     context: &VideoContext,
@@ -372,6 +403,12 @@ fn rgb_source_images_encode_as_converting_by_hand() -> TestResult {
             &bytes[chroma_start..chroma_start + chroma_bytes],
             sample,
         );
+        // The encoder reads whatever the converter wrote, so a wrong value encodes the same
+        // both ways: check the 4:4:4 chroma itself. (4:2:0 chroma is filtered over its
+        // neighbours.)
+        if chroma == PyroWaveChroma::Yuv444 {
+            check_444_chroma(&yuv, format);
+        }
         // Frames converted at 4:2:0 say where the converter put the chroma.
         let by_hand = config.with_color(PyroWaveColor {
             chroma_siting_left: chroma == PyroWaveChroma::Yuv420,

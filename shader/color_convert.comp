@@ -213,8 +213,8 @@ void main() {
         atomicOr(output_data[uv_word_idx], q8_c(yuv.y) << (uv_byte_offset * 8u));
 
         uint v_byte_idx = uv_byte_idx + 1u;
-        uint v_word_idx = uv_byte_idx / 4u;
-        uint v_byte_offset = uv_byte_idx % 4u;
+        uint v_word_idx = v_byte_idx / 4u;
+        uint v_byte_offset = v_byte_idx % 4u;
         atomicOr(output_data[v_word_idx], q8_c(yuv.z) << (v_byte_offset * 8u));
     } else if (params.output_format == 4u) {
         // YUV444P10 (10-bit): 2-plane semi-planar format.
