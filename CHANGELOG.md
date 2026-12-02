@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.0] - 03-12-2026
+
+### Added
+
+- Add PyroWave behind the `pyrowave` feature: an intra-only wavelet codec on compute shaders, for low delay at a high bitrate. `pixelforge::pyrowave` encodes RGB or YUV sources at 4:2:0 or 4:4:4, in 8 or 16 bits, and decodes, also on GPUs without Vulkan Video.
+- Add `VideoContext::lock_queue` and `lock_all_queues`, to hold the context's queues for calls that the submit and wait methods do not cover, such as `vkQueuePresentKHR` or `vkDeviceWaitIdle`, @trmosala (#68)
+- Add `VideoContextBuilder::with_device_owner`, to keep what owns an adopted device alive until the last clone of the context is gone, @trmosala (#68)
+
+### Changed
+
+- Read the encoded bitstream back from host-cached memory, @porkloin (#67)
+
+### Fixed
+
+- Fix wrong colours in 8-bit 4:4:4 conversions from RGB: Cr was written into the Cb byte, so pictures came out blue and green.
+- Fix decoder races: wait for both fences of a slot before reusing it, @trmosala (#66), keep copied frame images alive as long as their frames, @trmosala (#65), drain the submitted work before the reorder pool is dropped (#65), and order the copy's layout transitions with its semaphores, @trmosala (#63)
+
 ## [0.14.1] - 26-11-2026
 
 ### Fixed
