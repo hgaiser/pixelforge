@@ -16,6 +16,15 @@ use crate::vulkan::VideoContext;
 
 static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// A new encoder's id, unique among every kind of encoder: a [`DmaBufImage`]
+/// remembers the one that made it.
+///
+/// [`DmaBufImage`]: crate::DmaBufImage
+#[cfg_attr(not(feature = "pyrowave"), allow(dead_code))]
+pub(crate) fn next_encoder_id() -> u64 {
+    NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The codec-erased operations every [`CodecEncoder`] exposes.
 ///
 /// One blanket impl covers all codecs, so [`Encoder`] can hold any of them
@@ -124,7 +133,7 @@ impl Encoder {
             conversion: plan.conversion,
             converter,
             pts_offset: 0,
-            id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            id: next_encoder_id(),
             ticket: 0,
             last_frame_slot: None,
             generation: 0,

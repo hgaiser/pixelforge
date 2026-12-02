@@ -185,6 +185,7 @@ impl EncodePlan {
             ycbcr_2plane_444_formats: self.ycbcr_2plane_444,
             video_encode_av1: self.codecs.contains(&Codec::AV1),
             video_encode_rgb_conversion: self.rgb_conversion,
+            ..DeviceFeatures::default()
         }
     }
 }
@@ -203,6 +204,18 @@ struct AdoptPlan {
     /// decoder uses.
     unified_image_layouts: bool,
     internally_synchronized_queues: bool,
+    /// What the device reports for PyroWave, when it was asked for.
+    #[cfg(feature = "pyrowave")]
+    pyrowave: Option<crate::pyrowave::device::PyroWaveSupport>,
+    /// The DMA-BUF and sync_file extensions the device has, for a PyroWave
+    /// encoder when no video encoder detects them.
+    #[cfg(feature = "pyrowave")]
+    pyrowave_external: ExternalSupport,
+    /// Whether the device has `samplerYcbcrConversion`, and the two-plane
+    /// 4:4:4 formats, for sampling PyroWave's decoded frames when no video
+    /// encoder asks for them.
+    #[cfg(feature = "pyrowave")]
+    pyrowave_ycbcr: (bool, bool),
 }
 
 impl AdoptPlan {
@@ -214,13 +227,52 @@ impl AdoptPlan {
     ) -> Result<Self> {
         let encode_codecs = &builder.required_encode_codecs;
         let decode_codecs = &builder.required_decode_codecs;
-        if encode_codecs.is_empty() && decode_codecs.is_empty() {
+        if encode_codecs.is_empty() && decode_codecs.is_empty() && !builder.compute_only() {
             return Err(PixelForgeError::InvalidInput(
                 "an adopted device needs at least one codec, asked for with require_encode or \
-                 require_decode"
+                 require_decode, or PyroWave, asked for with require_pyrowave"
                     .to_string(),
             ));
         }
+        #[cfg(feature = "pyrowave")]
+        let pyrowave_ycbcr = if builder.required_pyrowave {
+            let extensions = DeviceExtensions::of(instance, physical_device);
+            let has_444 = extensions.has(ash::ext::ycbcr_2plane_444_formats::NAME);
+            let mut ycbcr = vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default();
+            let mut ycbcr_444 = vk::PhysicalDeviceYcbcr2Plane444FormatsFeaturesEXT::default();
+            let mut query = vk::PhysicalDeviceFeatures2::default().push(&mut ycbcr);
+            if has_444 {
+                query = query.push(&mut ycbcr_444);
+            }
+            unsafe { instance.get_physical_device_features2(physical_device, &mut query) };
+            (
+                ycbcr.sampler_ycbcr_conversion != 0,
+                has_444 && ycbcr_444.ycbcr2plane444_formats != 0,
+            )
+        } else {
+            (false, false)
+        };
+        #[cfg(feature = "pyrowave")]
+        let pyrowave_external = if builder.required_pyrowave {
+            let extensions = DeviceExtensions::of(instance, physical_device);
+            ExternalSupport::detect(|name| extensions.has(name))
+        } else {
+            ExternalSupport::default()
+        };
+        #[cfg(feature = "pyrowave")]
+        let pyrowave = if builder.required_pyrowave {
+            let extensions = DeviceExtensions::of(instance, physical_device);
+            Some(
+                crate::pyrowave::device::query(instance, physical_device, |name| {
+                    extensions.has(name)
+                })
+                .map_err(|reason| {
+                    PixelForgeError::NoSuitableDevice(format!("cannot run PyroWave: {reason}"))
+                })?,
+            )
+        } else {
+            None
+        };
         let encode = (!encode_codecs.is_empty())
             .then(|| {
                 EncodePlan::new(
@@ -239,7 +291,12 @@ impl AdoptPlan {
         let (transfer, compute) = match (&encode, &decode) {
             (Some(e), _) => (e.families.transfer, e.families.compute),
             (None, Some(d)) => (d.transfer, d.compute),
-            (None, None) => unreachable!("a codec was asked for"),
+            (None, None) => {
+                // PyroWave alone: any family does for the video flag.
+                let scanned =
+                    scan_queue_families(instance, physical_device, vk::QueueFlags::COMPUTE)?;
+                (scanned.transfer, scanned.compute)
+            }
         };
         Ok(Self {
             unified_image_layouts: decode.is_some()
@@ -254,7 +311,32 @@ impl AdoptPlan {
             transfer,
             compute,
             decode_codecs: decode_codecs.clone(),
+            #[cfg(feature = "pyrowave")]
+            pyrowave,
+            #[cfg(feature = "pyrowave")]
+            pyrowave_external,
+            #[cfg(feature = "pyrowave")]
+            pyrowave_ycbcr,
         })
+    }
+
+    /// The DMA-BUF support the context gets: the encode plan's, or for
+    /// PyroWave alone, the one detected for it.
+    fn external(&self) -> ExternalSupport {
+        match &self.encode {
+            Some(encode) => encode.external,
+            #[cfg(feature = "pyrowave")]
+            None => self.pyrowave_external,
+            #[cfg(not(feature = "pyrowave"))]
+            None => ExternalSupport::default(),
+        }
+    }
+
+    fn has_pyrowave(&self) -> bool {
+        #[cfg(feature = "pyrowave")]
+        return self.pyrowave.is_some();
+        #[cfg(not(feature = "pyrowave"))]
+        false
     }
 
     fn roles(&self) -> QueueRoles {
@@ -278,6 +360,19 @@ impl AdoptPlan {
         if self.unified_image_layouts {
             names.push(ash::khr::unified_image_layouts::NAME);
         }
+        #[cfg(feature = "pyrowave")]
+        if self.pyrowave.is_some() {
+            // Listed by the codecs' plans too; PyroWave alone needs them as
+            // much.
+            names.push(ash::khr::synchronization2::NAME);
+            names.push(ash::khr::timeline_semaphore::NAME);
+            names.push(ash::khr::push_descriptor::NAME);
+            names.extend(crate::pyrowave::device::EXTENSIONS);
+            names.extend(self.pyrowave_external.extension_names());
+            if self.pyrowave_ycbcr.1 {
+                names.push(ash::ext::ycbcr_2plane_444_formats::NAME);
+            }
+        }
         let mut unique = Vec::with_capacity(names.len());
         for name in names {
             if !unique.contains(&name) {
@@ -288,14 +383,31 @@ impl AdoptPlan {
     }
 
     fn features(&self) -> DeviceFeatures {
-        self.encode
-            .as_ref()
-            .map(EncodePlan::features)
-            .unwrap_or(DeviceFeatures {
-                synchronization2: true,
-                timeline_semaphore: true,
-                ..DeviceFeatures::default()
-            })
+        #[allow(unused_mut)]
+        let mut features =
+            self.encode
+                .as_ref()
+                .map(EncodePlan::features)
+                .unwrap_or(DeviceFeatures {
+                    synchronization2: true,
+                    timeline_semaphore: true,
+                    ..DeviceFeatures::default()
+                });
+        #[cfg(feature = "pyrowave")]
+        if self.pyrowave.is_some() {
+            features.shader_float16 = true;
+            // Decoded frames are two-plane YCbCr, sampled through a
+            // conversion, and 4:4:4 ones need the two-plane 4:4:4 formats.
+            features.sampler_ycbcr_conversion |= self.pyrowave_ycbcr.0;
+            features.ycbcr_2plane_444_formats |= self.pyrowave_ycbcr.1;
+            features.shader_int16 = true;
+            features.storage_buffer8_bit_access = true;
+            features.storage_buffer16_bit_access = true;
+            features.subgroup_size_control = true;
+            features.compute_full_subgroups = true;
+            features.shader_storage_image_write_without_format = true;
+        }
+        features
     }
 }
 
@@ -465,10 +577,13 @@ impl VideoContextBuilder {
                 device_properties,
                 supported_encode_codecs: encode_plan.map(|e| e.codecs.clone()).unwrap_or_default(),
                 supported_decode_codecs,
-                has_push_descriptor: encode_plan.is_some_and(|e| e.push_descriptor),
+                has_push_descriptor: encode_plan.is_some_and(|e| e.push_descriptor)
+                    || plan.has_pyrowave(),
                 has_video_encode_rgb_conversion: encode_plan.is_some_and(|e| e.rgb_conversion),
                 has_unified_image_layouts: declared_unified_image_layouts,
-                external: encode_plan.map(|e| e.external).unwrap_or_default(),
+                #[cfg(feature = "pyrowave")]
+                pyrowave: plan.pyrowave,
+                external: plan.external(),
                 owns_device: false,
                 _device_owner: self.device_owner,
                 retired_semaphores: Default::default(),

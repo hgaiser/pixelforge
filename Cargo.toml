@@ -3,7 +3,7 @@ name = "pixelforge"
 version = "0.14.1"
 edition = "2024"
 description = "A Vulkan-based video encoding and decoding library for Rust"
-license = "BSD-2-Clause"
+license = "BSD-2-Clause AND MIT"
 repository = "https://github.com/hgaiser/pixelforge"
 keywords = ["vulkan", "video", "encoding", "decoding", "h264"]
 categories = ["multimedia::video", "graphics"]
@@ -28,6 +28,8 @@ members = [".", "tools"]
 [features]
 default = []
 dmabuf = []
+# PyroWave, an intra-only wavelet codec on compute shaders (src/pyrowave).
+pyrowave = []
 
 [dependencies]
 ash = { package = "pixelforge-ash", version = "0.38.1", features = ["loaded"] }

@@ -7,6 +7,6 @@ license = "BSD-2-Clause"
 publish = false
 
 [dependencies]
-pixelforge = { path = ".." }
+pixelforge = { path = "..", features = ["pyrowave"] }
 pollster = "1.0"
 tracing-subscriber = { version = "0.3.22", features = ["env-filter"] }

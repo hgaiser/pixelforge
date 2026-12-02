@@ -313,15 +313,23 @@ impl Producer {
             layer_count: 1,
         };
         let (w, h) = (self.width, self.height);
-        let regions: Vec<vk::BufferImageCopy> =
-            if self.format == vk::Format::G8_B8R8_2PLANE_420_UNORM {
-                vec![
-                    plane_copy(0, vk::ImageAspectFlags::PLANE_0, w, h),
-                    plane_copy((w * h) as u64, vk::ImageAspectFlags::PLANE_1, w / 2, h / 2),
-                ]
-            } else {
-                vec![plane_copy(0, vk::ImageAspectFlags::COLOR, w, h)]
-            };
+        let regions: Vec<vk::BufferImageCopy> = match self.format {
+            vk::Format::G8_B8R8_2PLANE_420_UNORM => vec![
+                plane_copy(0, vk::ImageAspectFlags::PLANE_0, w, h),
+                plane_copy((w * h) as u64, vk::ImageAspectFlags::PLANE_1, w / 2, h / 2),
+            ],
+            // P010: 16-bit samples.
+            vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 => vec![
+                plane_copy(0, vk::ImageAspectFlags::PLANE_0, w, h),
+                plane_copy(
+                    (w * h * 2) as u64,
+                    vk::ImageAspectFlags::PLANE_1,
+                    w / 2,
+                    h / 2,
+                ),
+            ],
+            _ => vec![plane_copy(0, vk::ImageAspectFlags::COLOR, w, h)],
+        };
         let written = self.written;
         unsafe {
             one_shot(&context, |cb| {
@@ -742,4 +750,233 @@ fn sync_files_chain_frames() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("{released} of {FRAMES} releases came as a pending sync_file");
     Ok(())
+}
+
+/// PyroWave reads DMA-BUFs through the same import as the video encoders:
+/// an RGB buffer by the colour converter, an NV12 one copied into its
+/// planes. Each must encode exactly what the same pixels do without a
+/// DMA-BUF: an ordinary RGB image, or the planes uploaded directly.
+#[cfg(feature = "pyrowave")]
+mod pyrowave {
+    use super::*;
+    use pixelforge::pyrowave::{
+        PyroWaveChroma, PyroWaveConfig, PyroWaveEncoder, PyroWavePlaneFormat, PyroWavePlanes,
+    };
+
+    fn context() -> Result<VideoContext, Box<dyn std::error::Error>> {
+        common::init_logging();
+        Ok(VideoContextBuilder::new()
+            .require_pyrowave()
+            .enable_validation(std::env::var("PIXELFORGE_VALIDATION").is_ok())
+            .build()?)
+    }
+
+    fn exportable(encoder: &PyroWaveEncoder) -> Vec<u64> {
+        encoder.dmabuf_format().map_or(Vec::new(), |format| {
+            format
+                .modifiers
+                .iter()
+                .filter(|m| m.exportable)
+                .map(|m| m.modifier)
+                .collect()
+        })
+    }
+
+    /// Planar Y, Cb, Cr from NV12.
+    fn planar(nv12: &[u8], w: usize, h: usize) -> Vec<u8> {
+        let (y, uv) = nv12.split_at(w * h);
+        let mut out = y.to_vec();
+        out.extend(uv.iter().step_by(2));
+        out.extend(uv.iter().skip(1).step_by(2));
+        out
+    }
+
+    #[test]
+    #[ignore = "requires a device with DMA-BUF support that runs PyroWave"]
+    fn pyrowave_rgb_buffers_encode_as_images() -> Result<(), Box<dyn std::error::Error>> {
+        let context = context()?;
+        let (w, h) = (320, 256);
+        let config = PyroWaveConfig::new(w, h, PyroWaveChroma::Yuv420).with_source(Source::Rgb(
+            RgbSource::new(RgbFormat::BGRA, ColorSpec::Srgb),
+        ));
+        let mut reference = PyroWaveEncoder::new(context.clone(), config)?;
+        let mut encoder = PyroWaveEncoder::new(context.clone(), config)?;
+        let modifiers = exportable(&encoder);
+        if modifiers.is_empty() {
+            eprintln!("skipping: no RGB modifier the converter reads");
+            return Ok(());
+        }
+        let allocated = encoder.allocate_input(&modifiers)?;
+        assert!(allocated.is_zero_copy(), "the converter samples the buffer");
+        let exported = allocated.export()?;
+        let mut producer = Producer::import(&context, &exported)?;
+        let mut imported_encoder = PyroWaveEncoder::new(context.clone(), config)?;
+        let imported = imported_encoder.import(&exported)?;
+        for n in 0..FRAMES {
+            let data = bgra_frame(w, h, n);
+            let src = unsafe { common::source::create_src_image(&context, w, h, &data)? };
+            let image = SourceImage::new(
+                &context,
+                src.image,
+                Handoff::Device {
+                    layout: vk::ImageLayout::GENERAL,
+                },
+            )?;
+            let expected = reference.submit(Frame::image(&image))?.into_data();
+            producer.write(&data)?;
+            let allocated_frame = encoder.submit(Frame::external(&allocated))?.into_data();
+            assert!(
+                allocated_frame == expected,
+                "frame {n}: allocated RGB differs"
+            );
+            let imported_frame = imported_encoder
+                .submit(Frame::external(&imported))?
+                .into_data();
+            assert!(
+                imported_frame == expected,
+                "frame {n}: imported RGB differs"
+            );
+            assert!(!allocated.released().is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a device with DMA-BUF support that runs PyroWave"]
+    fn pyrowave_nv12_buffers_encode_as_planes() -> Result<(), Box<dyn std::error::Error>> {
+        let context = context()?;
+        let (w, h) = (320, 256);
+        let config = PyroWaveConfig::new(w, h, PyroWaveChroma::Yuv420);
+        let mut reference = PyroWaveEncoder::new(context.clone(), config)?;
+        let mut planes = PyroWavePlanes::new(
+            &context,
+            w,
+            h,
+            PyroWaveChroma::Yuv420,
+            PyroWavePlaneFormat::Unorm8,
+        )?;
+        let mut encoder = PyroWaveEncoder::new(context.clone(), config)?;
+        let format = encoder.dmabuf_format()?;
+        assert_eq!(format.format, drm_format::NV12);
+        let modifiers = exportable(&encoder);
+        if modifiers.is_empty() {
+            eprintln!("skipping: no NV12 modifier the encoder can allocate");
+            return Ok(());
+        }
+        let allocated = encoder.allocate_input(&modifiers)?;
+        println!("NV12 modifier {:#x}", allocated.modifier());
+        let mut producer = Producer::import(&context, &allocated.export()?)?;
+        for n in 0..FRAMES {
+            let data = nv12_frame(w, h, n);
+            planes.upload(&planar(&data, w as usize, h as usize))?;
+            let expected = reference.encode_planes(&planes)?.into_data();
+            producer.write(&data)?;
+            let actual = encoder.submit(Frame::external(&allocated))?.into_data();
+            assert!(actual == expected, "frame {n}: NV12 DMA-BUF differs");
+        }
+        Ok(())
+    }
+
+    /// P010 is NV12 in 16-bit samples, 10 bits in the high bits.
+    fn p010_frame(w: u32, h: u32, n: u32) -> Vec<u8> {
+        nv12_frame(w, h, n)
+            .iter()
+            .flat_map(|&v| ((u16::from(v) << 8) & 0xffc0).to_le_bytes())
+            .collect()
+    }
+
+    /// Planar 16-bit Y, Cb, Cr from P010.
+    fn planar16(p010: &[u8], w: usize, h: usize) -> Vec<u8> {
+        let (y, uv) = p010.split_at(w * h * 2);
+        let mut out = y.to_vec();
+        for component in 0..2 {
+            for pair in uv.as_chunks::<4>().0 {
+                out.extend_from_slice(&pair[2 * component..2 * component + 2]);
+            }
+        }
+        out
+    }
+
+    #[test]
+    #[ignore = "requires a device with DMA-BUF support that runs PyroWave"]
+    fn pyrowave_p010_buffers_encode_as_planes() -> Result<(), Box<dyn std::error::Error>> {
+        let context = context()?;
+        let (w, h) = (320, 256);
+        let config = PyroWaveConfig::new(w, h, PyroWaveChroma::Yuv420)
+            .with_input_format(PyroWavePlaneFormat::Unorm16);
+        let mut reference = PyroWaveEncoder::new(context.clone(), config)?;
+        let mut planes = PyroWavePlanes::new(
+            &context,
+            w,
+            h,
+            PyroWaveChroma::Yuv420,
+            PyroWavePlaneFormat::Unorm16,
+        )?;
+        let mut encoder = PyroWaveEncoder::new(context.clone(), config)?;
+        assert_eq!(encoder.dmabuf_format()?.format, drm_format::P010);
+        let modifiers = exportable(&encoder);
+        if modifiers.is_empty() {
+            eprintln!("skipping: no P010 modifier the encoder can allocate");
+            return Ok(());
+        }
+        let allocated = encoder.allocate_input(&modifiers)?;
+        println!("P010 modifier {:#x}", allocated.modifier());
+        let mut producer = Producer::import(&context, &allocated.export()?)?;
+        for n in 0..FRAMES {
+            let data = p010_frame(w, h, n);
+            planes.upload(&planar16(&data, w as usize, h as usize))?;
+            let expected = reference.encode_planes(&planes)?.into_data();
+            producer.write(&data)?;
+            let actual = encoder.submit(Frame::external(&allocated))?.into_data();
+            assert!(actual == expected, "frame {n}: P010 DMA-BUF differs");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a device with sync_file support that runs PyroWave"]
+    fn pyrowave_sync_files_chain_frames() -> Result<(), Box<dyn std::error::Error>> {
+        let context = context()?;
+        let (w, h) = (320, 256);
+        let mut encoder = PyroWaveEncoder::new(
+            context.clone(),
+            PyroWaveConfig::new(w, h, PyroWaveChroma::Yuv420),
+        )?;
+        let modifiers = exportable(&encoder);
+        if modifiers.is_empty() {
+            eprintln!("skipping: no modifier the encoder can allocate");
+            return Ok(());
+        }
+        let allocated = encoder.allocate_input(&modifiers)?;
+        let mut producer = Producer::import(&context, &allocated.export()?)?;
+        let mut fence = None;
+        for n in 0..FRAMES {
+            producer.write(&nv12_frame(w, h, n))?;
+            let mut frame = Frame::external(&allocated).signal_sync_file();
+            if let Some(fence) = fence.take() {
+                frame = frame.wait_sync_file(fence);
+            }
+            assert!(!encoder.submit(frame)?.data().is_empty());
+            fence = encoder.take_release_sync_file();
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a device with DMA-BUF support that runs PyroWave"]
+    fn pyrowave_refuses_another_encoders_buffer() -> Result<(), Box<dyn std::error::Error>> {
+        let context = context()?;
+        let (w, h) = (320, 256);
+        let config = PyroWaveConfig::new(w, h, PyroWaveChroma::Yuv420);
+        let owner = PyroWaveEncoder::new(context.clone(), config)?;
+        let mut other = PyroWaveEncoder::new(context.clone(), config)?;
+        let modifiers = exportable(&owner);
+        if modifiers.is_empty() {
+            eprintln!("skipping: no modifier the encoder can allocate");
+            return Ok(());
+        }
+        let allocated = owner.allocate_input(&modifiers)?;
+        assert!(other.submit(Frame::external(&allocated)).is_err());
+        Ok(())
+    }
 }

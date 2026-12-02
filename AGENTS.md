@@ -257,6 +257,129 @@ a picture order count that wrapped at 512, and the count no longer wraps. Run
 it after a change to the encode flow, with a base revision that has those
 changes (`scripts/compare_b0.sh <revision>`), for an exact comparison.
 
+PyroWave (`--features pyrowave`, `src/pyrowave/`) is a second kind of codec:
+upstream's intra-only wavelet codec
+([Themaister/pyrowave](https://github.com/Themaister/pyrowave), bitstream v1)
+on compute shaders, with no video queue. Its shaders in `shader/pyrowave/`
+are upstream's (MIT, keep `shader/pyrowave/LICENSE`) with one change, see
+`shader/pyrowave/README.md`; the Rust around them is pixelforge's. A context built with `require_pyrowave`
+and no codec creates no video queue and enables no video extension, which is
+also how that path gets exercised on hardware that has video.
+
+An encoder and a decoder ported from the same shaders can share a mistake
+and still round-trip perfectly, so the device tests
+(`src/pyrowave/device_tests.rs`, in the crate because they read internals)
+check both against `src/pyrowave/reference.rs`, a decoder of coefficients
+written from upstream's `bitstream/bitstream.md` rather than from the
+shaders: every coefficient sent must be within a quantizer step of the
+encoder's forward transform, and the decoder's dequantized coefficients must
+match the reference's. Run them under validation and without:
+
+```bash
+PIXELFORGE_VALIDATION=1 RUST_LOG=warn cargo test --features pyrowave --lib pyrowave -- --ignored --nocapture
+cargo test --features pyrowave --test adopted pyrowave -- --ignored
+```
+
+The tool reads and writes upstream's `PWV1` files; compare with ffmpeg as
+for the other codecs:
+
+```bash
+cargo run --release -p pixelforge-tools --bin pyrowave -- encode \
+        testdata/test_frames_320x240_yuv420p.yuv out.pwv --size 320x240 --mbps 40 --fps 30 \
+    && cargo run --release -p pixelforge-tools --bin pyrowave -- decode out.pwv decoded.yuv \
+    && ffmpeg -hide_banner -s 320x240 -pix_fmt yuv420p -f rawvideo -i testdata/test_frames_320x240_yuv420p.yuv \
+        -s 320x240 -pix_fmt yuv420p -f rawvideo -i decoded.yuv -lavfi psnr -f null -
+```
+
+`decode --packet 1400 --drop-every N` loses every Nth packet, for the
+partial-frame path.
+
+`scripts/pyrowave_interop.sh` checks against upstream's own implementation.
+It builds upstream's C library once into `target/pyrowave-ref` (this runs
+upstream's `checkout_granite.sh` and CMake), then encodes generated frames
+with both encoders and decodes each one's frames with both decoders. The
+frames must match but for padding bits, and the decoded samples exactly.
+Run it after touching anything in `src/pyrowave/` or `shader/pyrowave/`.
+
+The encoder takes frames from the shared input path too
+(`PyroWaveEncoder::submit`, `src/pyrowave/input.rs`): a `SourceImage` or a
+DMA-BUF, YUV or RGB. They land in a luma image and an interleaved chroma
+image, the layout the colour converter writes and NV12 has, and the encoder
+reads Cb and Cr through two views of the chroma image that swizzle each into
+the first component, as upstream reads NV12. `src/pyrowave/input_tests.rs`
+and the `pyrowave` tests in `tests/dmabuf.rs` check every such path byte for
+byte against uploading the same samples as three planes; a wrong swizzle or
+plane would otherwise show only as slightly wrong colour. Run the DMA-BUF
+ones with `--features dmabuf,pyrowave`.
+
+The decoder also sits behind the video codecs' `Decoder`
+(`Decoder::new_pyrowave`, `src/pyrowave/stream.rs`). `PyroWaveDecoder`
+decodes into planes of its own, and `shader/pyrowave_pack.comp`
+(pixelforge's, not upstream's) packs them into NV12 or P010 (or the 4:4:4
+forms) in a buffer, copied into the frame image in the same submission.
+Upstream's shaders are not changed for this: upstream's inverse transform
+writes each component to its own image, and a storage write cannot fill one
+channel of a texel, so interleaving there would mean forking that shader.
+For P010 the
+last inverse transform pass stores 10-bit values (upstream's `RangeScale` of
+1023/65535) and the pack pass shifts them up. `src/pyrowave/stream_tests.rs`
+checks the frames against the planes interleaved by hand, and the stream
+handling (pts, partial frames, size changes, two threads); the interop
+script checks the P010 against upstream's 10-bit output. The pack and copy cost
+about 30 µs of GPU time per 1080p frame, the same at 8 and 16 bits.
+
+Writing the frame image's planes directly, through `R8`/`R8G8` (or
+`R16`/`R16G16`) storage views, was tried and dropped. It saved about 10 µs,
+but it needs `STORAGE` usage on the frame image, and a consumer's view of
+the whole image inherits that usage. NV12 and P010 have no storage feature
+on NVIDIA, so the ycbcr view `sample_frame` makes became invalid
+(`VUID-VkImageViewCreateInfo-usage-02275`), while the same view of a video
+frame is valid. Frames from every codec must take the same consumer code,
+so the frame images carry no `STORAGE`. A `.pwv` file goes through
+the `decode` tool and the `sample_frame` example like any stream;
+`PIXELFORGE_PYROWAVE_P010=1` makes the tool write P010. Compare
+`sample_frame`'s output with ffmpeg told the example's matrix
+(`-vf scale=in_color_matrix=bt709:in_range=tv` at 1080p): about 95% of
+pixels within 2.
+
+What was found porting it:
+
+- `block_packing.comp` gathers sign bits in shared memory it never clears,
+  and leaves the padding up to the next word as the buffer was. Decoders
+  ignore those bits, but they made encoding non-deterministic and would send
+  stale memory out with each frame. The shader now clears its shared memory
+  and the encoder zeroes the bitstream buffer before packing.
+  `encoding_is_deterministic` and the padding check in
+  `packet::validate_frame` keep it so. Clearing them on the CPU instead cost
+  about 0.45 ms per 1080p frame.
+- The shaders write the bitstream with 8-bit stores. Into host memory over
+  PCIe that took 0.4 to 1.9 ms per 1080p frame on NVIDIA; into device
+  memory, then copied, 16 µs. Upstream copies too, for the same reason. The
+  decoder copies its payload into device memory for the same reason.
+- The decoder does not walk each block's planes to check its size (that
+  cost as much as the decode). The payload is padded instead, so that no
+  block makes the shader read past it; see `PAYLOAD_PADDING`.
+
+At 1080p 4:2:0 and 200 Mbit/s on an RTX 5080: the encode is 170 µs on the
+GPU and about 0.3 ms from submit to the frame on the CPU; the decode about
+0.2 ms, and taking a frame's packets about 30 µs. An RGB source adds about
+0.14 ms: the colour converter runs as a submission of its own before the
+encode.
+
+To compare with upstream, mind how it counts: its
+`pyrowave_device_report_performance_stats` divides each stage's GPU time by
+the number of Granite frame contexts, and every encode and every decode call
+starts one. A program that encodes and decodes each frame sees half the real
+time per stage. Encoding only, upstream's stages are DWT 18 µs, quantization
+45, rate control 24 and packing 14 at 1080p on an RTX 5080, about what
+pixelforge's take.
+
+Not checked yet: every device other than NVIDIA. NVIDIA's
+subgroups are always 32 lanes, so the 64-lane ballot split in
+`block_packing.comp`, the below-16-lane fallback in `wavelet_dequant.comp`
+and the 16- and 64-lane `resolve_rate_control.comp` have never run. Check
+those on RADV (wave64 and wave32) and ANV before relying on them there.
+
 A test binary that builds many contexts must call `common::init_logging()`
 first, also for another reason than logging: the NVIDIA driver can be loaded
 only about 26 times in one process, and that call keeps it loaded.

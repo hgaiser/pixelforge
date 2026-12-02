@@ -37,24 +37,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut args = std::env::args().skip(1);
     let input_path = args.next().unwrap_or_else(|| {
-        eprintln!("usage: sample_frame <input.264|.265|.obu> [output.rgba]");
+        eprintln!("usage: sample_frame <input.264|.265|.obu|.pwv> [output.rgba]");
         std::process::exit(1);
     });
     let output_path = args.next();
+    // PyroWave (`.pwv`, with the `pyrowave` feature) decodes through the same
+    // Decoder into the same kind of frames; only the set-up differs.
+    let pyrowave = input_path.ends_with(".pwv");
     let codec = match input_path.rsplit('.').next() {
         Some("264") => Codec::H264,
         Some("265") => Codec::H265,
         Some("obu") => Codec::AV1,
+        Some("pwv") if cfg!(feature = "pyrowave") => Codec::H264,
         _ => return Err(format!("unknown stream extension in {input_path:?}").into()),
     };
     let stream = std::fs::read(&input_path)?;
 
     let validation = std::env::var("PIXELFORGE_VALIDATION").is_ok();
-    let context = VideoContextBuilder::new()
+    let mut builder = VideoContextBuilder::new()
         .app_name("pixelforge-sample")
-        .require_decode(codec)
-        .enable_validation(validation)
-        .build()?;
+        .enable_validation(validation);
+    builder = if pyrowave {
+        pyrowave_context(builder)
+    } else {
+        builder.require_decode(codec)
+    };
+    let context = builder.build()?;
 
     println!(
         "Device: {}",
@@ -74,7 +82,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Built lazily: the picture format is only known once the stream's first
     // parameter set has been parsed, and the ycbcr conversion depends on it.
     let mut sampler: Option<Sampler> = None;
-    let mut decoder = Decoder::new(context.clone(), config)?;
+    let mut decoder = if pyrowave {
+        pyrowave_decoder(&context, consumer_family)?
+    } else {
+        Decoder::new(context.clone(), config)?
+    };
+    // A video stream in chunks the decoder frames itself; PyroWave a frame
+    // at a time, from its PWV1 file.
+    let pieces: Vec<&[u8]> = if pyrowave {
+        pwv_frames(&stream)?
+    } else {
+        stream.chunks(64 * 1024).collect()
+    };
 
     let mut count = 0usize;
     let start = std::time::Instant::now();
@@ -91,7 +110,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         count += 1;
         Ok(())
     };
-    for (index, piece) in stream.chunks(64 * 1024).enumerate() {
+    for (index, piece) in pieces.into_iter().enumerate() {
         decoder.decode(piece, index as u64)?;
         while let FramePoll::Frame(frame) = decoder.try_next_frame()? {
             on_frame(frame)?;
@@ -118,6 +137,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     drop(sampler);
     drop(decoder);
     Ok(())
+}
+
+#[cfg(feature = "pyrowave")]
+fn pyrowave_context(builder: VideoContextBuilder) -> VideoContextBuilder {
+    builder.require_pyrowave()
+}
+
+#[cfg(feature = "pyrowave")]
+fn pyrowave_decoder(
+    context: &VideoContext,
+    consumer_family: u32,
+) -> Result<Decoder, Box<dyn std::error::Error>> {
+    let config = pixelforge::pyrowave::PyroWaveDecodeConfig::default()
+        .with_consumer_queue_family(consumer_family);
+    Ok(Decoder::new_pyrowave(context.clone(), config)?)
+}
+
+#[cfg(not(feature = "pyrowave"))]
+fn pyrowave_context(builder: VideoContextBuilder) -> VideoContextBuilder {
+    builder
+}
+
+#[cfg(not(feature = "pyrowave"))]
+fn pyrowave_decoder(_: &VideoContext, _: u32) -> Result<Decoder, Box<dyn std::error::Error>> {
+    Err("PyroWave needs the pyrowave feature".into())
+}
+
+/// The frames of a PyroWave `PWV1` file: a 24-byte header, then each frame
+/// behind its size as a little-endian u32.
+fn pwv_frames(data: &[u8]) -> Result<Vec<&[u8]>, Box<dyn std::error::Error>> {
+    if data.get(..4) != Some(b"PWV1".as_slice()) {
+        return Err("not a PWV1 file".into());
+    }
+    let mut frames = Vec::new();
+    let mut pos = 24;
+    while pos + 4 <= data.len() {
+        let size = u32::from_le_bytes(data[pos..pos + 4].try_into()?) as usize;
+        frames.push(data.get(pos + 4..pos + 4 + size).ok_or("truncated frame")?);
+        pos += 4 + size;
+    }
+    Ok(frames)
 }
 
 /// How many descriptors one combined image sampler of `format` costs.

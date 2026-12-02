@@ -26,10 +26,7 @@
 //! public. Ignored by default: requires a Vulkan Video device. Run with
 //! `cargo test --lib -- --ignored`.
 
-#[allow(dead_code)]
-#[path = "../../tests/common/source.rs"]
-mod source;
-use source::{SrcImage, create_src_image, host_buffer, one_shot};
+use crate::test_source::{SrcImage, create_src_image, host_buffer, one_shot};
 
 use super::{ColorConverter, ColorConverterConfig, ColorRange, ColorSpec, OutputFormat, RgbFormat};
 use crate::encoder::input::SourceOwnership;

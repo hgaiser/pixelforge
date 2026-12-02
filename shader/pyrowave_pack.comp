@@ -1,0 +1,49 @@
+#version 450
+// Packs the PyroWave decoder's three planes into the bytes of a two-plane
+// image: NV12 or its 4:4:4 form at 8 bits, P010 or its 4:4:4 form at 16.
+// pixelforge's own; the PyroWave shaders write each component to an image
+// of its own, and a storage write cannot fill one channel of a texel.
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uY;
+layout(set = 0, binding = 1) uniform sampler2D uCb;
+layout(set = 0, binding = 2) uniform sampler2D uCr;
+layout(set = 0, binding = 3) writeonly buffer Out8 { uint8_t data[]; } out8;
+layout(set = 0, binding = 3) writeonly buffer Out16 { uint16_t data[]; } out16;
+
+layout(push_constant) uniform Registers
+{
+    uvec2 size;
+    uvec2 chroma_size;
+    // Where the chroma plane starts, in samples.
+    uint chroma_offset;
+    // 16-bit samples, holding 10-bit values in their low bits, are written
+    // shifted into the high bits as P010 has them. Otherwise 8-bit samples.
+    uint wide;
+} registers;
+
+void store(uint index, float value)
+{
+    if (registers.wide != 0u)
+        out16.data[index] = uint16_t(uint(round(value * 65535.0)) << 6);
+    else
+        out8.data[index] = uint8_t(uint(round(value * 255.0)));
+}
+
+void main()
+{
+    uvec2 p = gl_GlobalInvocationID.xy;
+    if (all(lessThan(p, registers.size)))
+        store(p.y * registers.size.x + p.x, texelFetch(uY, ivec2(p), 0).r);
+    if (all(lessThan(p, registers.chroma_size)))
+    {
+        uint index = registers.chroma_offset + 2u * (p.y * registers.chroma_size.x + p.x);
+        store(index, texelFetch(uCb, ivec2(p), 0).r);
+        store(index + 1u, texelFetch(uCr, ivec2(p), 0).r);
+    }
+}

@@ -34,6 +34,10 @@ H.265 and AV1, for both encode and decode.
 - **Optional DMA-BUF input**: import a producer's buffers, or allocate buffers
   for it, read with no copy where the driver allows, with sync_file fences
   (Linux only).
+- **Optional PyroWave**: an intra-only wavelet codec on compute shaders, for
+  streaming over a local network with an encode and a decode of well under
+  a millisecond each, with or without Vulkan Video. Checked on NVIDIA so
+  far.
 
 ## Supported Codecs
 
@@ -67,6 +71,7 @@ pixelforge = { git = "https://github.com/hgaiser/pixelforge", tag = "v0.12.0" }
 | Feature | Description |
 |---------|-------------|
 | `dmabuf` | DMA-BUF input and sync_file fences (Linux only). Enables, where the device has them, `VK_KHR_external_memory_fd`, `VK_EXT_external_memory_dma_buf`, `VK_EXT_image_drm_format_modifier`, `VK_KHR_external_semaphore_fd` and `VK_EXT_queue_family_foreign`. |
+| `pyrowave` | The [PyroWave](https://github.com/Themaister/pyrowave) codec (`pixelforge::pyrowave`), see [PyroWave](#pyrowave) below. |
 
 To enable DMA-BUF support:
 
@@ -376,6 +381,69 @@ copied on the GPU instead.
 The producer's write fence and the encoder's read fence can travel as
 sync_files: `Frame::wait_sync_file` and `Frame::signal_sync_file`.
 
+### PyroWave
+
+With the `pyrowave` feature, `pixelforge::pyrowave` encodes and decodes
+[PyroWave](https://github.com/Themaister/pyrowave), an intra-only codec on
+the CDF 9/7 wavelet with almost no entropy coding. It costs bits (upstream
+aims at 200 Mbit/s and more for 1080p at 60 frames per second) and buys an encode
+and a decode of well under a millisecond, a rate control that meets a
+frame size exactly, and a stream where a lost packet blurs part of one
+frame and nothing after it: game streaming over a local network.
+
+It runs on compute shaders and needs no video queue. A context built with
+`require_pyrowave` and no codec creates none, so it works on GPUs without
+Vulkan Video too. The bitstream is upstream's v1: on the same device,
+upstream's encoder gives the same frames (but for padding bits) and each
+decoder gives the same samples from the other's frames.
+
+```rust
+use pixelforge::VideoContextBuilder;
+use pixelforge::decoder::{Decoder, FramePoll};
+use pixelforge::pyrowave::{
+    PyroWaveChroma, PyroWaveConfig, PyroWaveDecodeConfig, PyroWaveEncoder,
+    PyroWavePlaneFormat, PyroWavePlanes,
+};
+
+let context = VideoContextBuilder::new().require_pyrowave().build()?;
+let (width, height, chroma) = (1920, 1080, PyroWaveChroma::Yuv420);
+let format = PyroWavePlaneFormat::Unorm8;
+
+// Y, Cb and Cr planes. An application that renders passes views of its
+// own planes with `PyroWaveInput` instead.
+let mut planes = PyroWavePlanes::new(&context, width, height, chroma, format)?;
+planes.upload(&yuv420p)?;
+
+let config = PyroWaveConfig::new(width, height, chroma).with_bit_rate(200_000_000, 60.0);
+let mut encoder = PyroWaveEncoder::new(context.clone(), config)?;
+let frame = encoder.encode_planes(&planes)?;
+
+// The same Decoder as the video codecs. Packets hold whole blocks and can
+// come in any order; a lost one costs detail only. Frames come out as
+// NV12 DecodedFrames, to sample or copy like any other.
+let mut decoder = Decoder::new_pyrowave(context, PyroWaveDecodeConfig::default())?;
+for (pts, packet) in frame.packets(1400).enumerate() {
+    decoder.decode(packet, pts as u64)?;
+}
+if let FramePoll::Frame(decoded) = decoder.try_next_frame()? {
+    // Sample decoded.image(), or copy it with a YuvDownloader.
+}
+```
+
+The encoder also takes frames the way the video encoders do:
+`PyroWaveConfig::with_source` describes them as YUV or RGB, and
+`PyroWaveEncoder::submit` takes a `Frame` of a `SourceImage` or, with the
+`dmabuf` feature, of a DMA-BUF from `PyroWaveEncoder::import` or
+`allocate_input`. RGB goes through the same colour converter, to SDR or
+HDR10, and costs about 0.14 ms more per 1080p frame.
+
+The decoder is the video codecs' `Decoder`, made with
+`Decoder::new_pyrowave`: the same sink and source, and `DecodedFrame`s in
+NV12 or P010 (or their 4:4:4 forms). Size and chroma come from the stream.
+A frame with blocks missing is shown when the next one starts to arrive, if
+enough of it is there. `pixelforge::pyrowave::PyroWaveDecoder` is the
+low-level decoder underneath, for decoding into planes of one's own.
+
 //! # Benchmarking
 
 Run the encode latency benchmark with:
@@ -405,7 +473,7 @@ cargo run --example sample_frame -- input.264 out.rgba
 
 The `tools` crate in the repository has command-line tools to check the
 library, with more options: `cargo run -p pixelforge-tools --bin encode`
-and `--bin decode`. Correctness checks that need a video device are
+and `--bin decode`, and `--bin pyrowave` for PyroWave. Correctness checks that need a video device are
 integration tests, ignored by default:
 
 ```
@@ -414,8 +482,9 @@ cargo test -- --ignored
 
 ## Shader Development
 
-The color conversion shader is precompiled to SPIR-V and embedded at build time.
-See [shader/README.md](shader/README.md) for details on editing and recompiling shaders.
+The color conversion and PyroWave shaders are precompiled to SPIR-V and
+embedded at build time. See [shader/README.md](shader/README.md) for
+details on editing and recompiling shaders.
 
 ## TODO's
 
@@ -430,4 +499,8 @@ Contributions are welcome! Please feel free to submit a Pull Request.
 This project was heavily inspired by the [vk_video_samples](https://github.com/nvpro-samples/vk_video_samples)
 repository by NVIDIA, which provided invaluable reference for Vulkan Video encoding.
 
-License: BSD-2-Clause
+The PyroWave codec and its shaders are Hans-Kristian Arntzen's
+[pyrowave](https://github.com/Themaister/pyrowave), under the MIT licence
+(`shader/pyrowave/LICENSE`).
+
+License: BSD-2-Clause AND MIT

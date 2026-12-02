@@ -44,7 +44,7 @@ use crate::vulkan::VideoContext;
 /// full stop, with no exception for a stream that changes resolution.
 pub(crate) struct DpbImage {
     context: VideoContext,
-    pub(super) image: vk::Image,
+    pub(crate) image: vk::Image,
     memory: vk::DeviceMemory,
     /// One view per slot backed by this image: all of them for a layered DPB,
     /// exactly one when each slot has an image of its own.
@@ -52,7 +52,7 @@ pub(crate) struct DpbImage {
 }
 
 impl DpbImage {
-    pub(super) fn without_views(
+    pub(crate) fn without_views(
         context: VideoContext,
         image: vk::Image,
         memory: vk::DeviceMemory,

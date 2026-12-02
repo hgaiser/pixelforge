@@ -481,7 +481,7 @@ impl ReorderBuffer {
 /// A plain device-local image for the reorder pool: a copy target, readback
 /// source and sampling source, with no view and no video profile (so it works
 /// on every driver).
-fn create_pool_image(
+pub(crate) fn create_pool_image(
     context: &VideoContext,
     width: u32,
     height: u32,

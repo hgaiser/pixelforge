@@ -148,7 +148,7 @@ pub struct DmaBufFormat {
 
 /// How a [`DmaBufImage`] is read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Access {
+pub(crate) enum Access {
     /// By the encode, made with its video profile.
     Encode,
     /// By a copy into the encoder's input image.
@@ -274,8 +274,20 @@ impl DmaBufImage {
         })
     }
 
+    /// The encoder that made it, and that encoder's conversion generation.
+    #[cfg_attr(not(feature = "pyrowave"), allow(dead_code))]
+    pub(crate) fn owner(&self) -> (u64, u64) {
+        self.owner
+    }
+
+    /// The frames that read it.
+    #[cfg_attr(not(feature = "pyrowave"), allow(dead_code))]
+    pub(crate) fn uses(&self) -> &Uses {
+        &self.uses
+    }
+
     /// The ownership transfers of the next frame that reads this image.
-    fn ownership(&self) -> SourceOwnership {
+    pub(crate) fn ownership(&self) -> SourceOwnership {
         let foreign = self.context.external().foreign_family();
         SourceOwnership {
             old_layout: if self.uses.was_read() {
@@ -348,63 +360,29 @@ fn quirks_allow(context: &VideoContext, format: vk::Format, modifier: u64, acces
 }
 
 /// What an encoder reads and how, worked out from its conversion.
-struct InputPlan {
-    vk_format: vk::Format,
-    zero_copy: Access,
+pub(crate) struct InputPlan {
+    pub vk_format: vk::Format,
+    pub zero_copy: Access,
     /// A way to read buffers the zero-copy path does not take, if any.
-    fallback: Option<Access>,
+    pub fallback: Option<Access>,
 }
 
-impl Encoder {
-    fn input_plan(&self) -> Result<InputPlan> {
-        let config = self.config();
-        let rgb_format = match config.source {
-            Source::Rgb(rgb) => Some(rgb.format.vk_format()),
-            Source::Yuv => None,
-        };
-        let plan = match self.conversion() {
-            Conversion::None => {
-                if config.chroma_format == ChromaFormat::Yuv422 {
-                    return Err(PixelForgeError::InvalidInput(
-                        "DMA-BUF input: no 4:2:2 encode".to_string(),
-                    ));
-                }
-                InputPlan {
-                    vk_format: get_video_format(config.chroma_format, config.bit_depth),
-                    zero_copy: Access::Encode,
-                    fallback: Some(Access::Copy),
-                }
-            }
-            Conversion::Encoder => InputPlan {
-                vk_format: rgb_format.expect("an encoder conversion has an RGB source"),
-                zero_copy: Access::Encode,
-                fallback: Some(Access::Copy),
-            },
-            Conversion::Shader => InputPlan {
-                vk_format: rgb_format.expect("a shader conversion has an RGB source"),
-                zero_copy: Access::Sample,
-                fallback: None,
-            },
-        };
-        // A B-frame is encoded only once the frame after its group arrives.
-        // Read directly, it would keep the producer's buffer that long, and a
-        // compositor has few of them. Copied, the buffer is free at once.
-        Ok(match plan {
-            InputPlan {
-                zero_copy: Access::Encode,
-                vk_format,
-                ..
-            } if config.b_frames > 0 => InputPlan {
-                vk_format,
-                zero_copy: Access::Copy,
-                fallback: None,
-            },
-            plan => plan,
-        })
-    }
+/// Makes the [`DmaBufImage`]s one encoder reads: the video encoder's, or a
+/// PyroWave encoder's.
+pub(crate) struct Reader<'a> {
+    pub context: &'a VideoContext,
+    /// The size of the encoder's frames.
+    pub size: vk::Extent2D,
+    /// The video profile, for images the encode reads directly.
+    pub profile: Option<vk::VideoProfileInfoKHR<'a>>,
+    /// The encoder, and its conversion's generation, that may read them.
+    pub owner: (u64, u64),
+    pub plan: InputPlan,
+}
 
+impl Reader<'_> {
     fn require_dmabuf(&self) -> Result<()> {
-        if self.context().external().dmabuf {
+        if self.context.external().dmabuf {
             Ok(())
         } else {
             Err(PixelForgeError::NoSuitableDevice(
@@ -412,27 +390,6 @@ impl Encoder {
                  VK_EXT_external_memory_dma_buf and VK_KHR_external_memory_fd"
                     .to_string(),
             ))
-        }
-    }
-
-    /// The image usage `access` needs, on an image to `export` or not.
-    ///
-    /// An image made to be exported also gets `TRANSFER_DST`, the usage a
-    /// producer writing into it needs. A driver may lay a buffer out
-    /// differently by usage, and then follow its own layout over the one an
-    /// importer gives it: NVIDIA's (615) pads LINEAR rows for `TRANSFER_DST`
-    /// and not for `TRANSFER_SRC` alone, and a producer importing the
-    /// unpadded export then writes every row in the wrong place.
-    fn usage(access: Access, export: bool) -> vk::ImageUsageFlags {
-        let usage = match access {
-            Access::Encode => vk::ImageUsageFlags::VIDEO_ENCODE_SRC_KHR,
-            Access::Copy => vk::ImageUsageFlags::TRANSFER_SRC,
-            Access::Sample => vk::ImageUsageFlags::SAMPLED,
-        };
-        if export {
-            usage | vk::ImageUsageFlags::TRANSFER_DST
-        } else {
-            usage
         }
     }
 
@@ -446,12 +403,11 @@ impl Encoder {
         access: Access,
         export: bool,
     ) -> Option<ModifierSupport> {
-        let context = self.context();
+        let context = self.context;
         if !quirks_allow(context, format, modifier, access) {
             return None;
         }
-        let profile = self.inner().common().profile.info();
-        let profiles = std::slice::from_ref(profile);
+        let profiles = self.profile.as_slice();
         let mut profile_list = vk::VideoProfileListInfoKHR::default().profiles(profiles);
         let mut external = vk::PhysicalDeviceExternalImageFormatInfo::default()
             .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
@@ -462,7 +418,7 @@ impl Encoder {
             .format(format)
             .ty(vk::ImageType::TYPE_2D)
             .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
-            .usage(Self::usage(access, export))
+            .usage(usage(access, export))
             .push(&mut external)
             .push(&mut drm);
         if access == Access::Encode {
@@ -481,7 +437,7 @@ impl Encoder {
         }
         .ok()?;
         let max = props.image_format_properties.max_extent;
-        let size = self.config().dimensions;
+        let size = self.size;
         if max.width < size.width || max.height < size.height {
             return None;
         }
@@ -496,7 +452,7 @@ impl Encoder {
 
     /// The modifiers the device knows for `format`, with their plane counts.
     fn known_modifiers(&self, format: vk::Format) -> Vec<(u64, u32)> {
-        let context = self.context();
+        let context = self.context;
         let query = |list: &mut vk::DrmFormatModifierPropertiesListEXT| {
             let mut props = vk::FormatProperties2::default().push(list);
             unsafe {
@@ -524,16 +480,9 @@ impl Encoder {
             .collect()
     }
 
-    /// The DRM format this encoder takes as a DMA-BUF, and what it can do
-    /// with each modifier the device knows for it.
-    ///
-    /// The format follows the [`Source`](crate::encoder::Source): the
-    /// encoder's YUV for a YUV source, the RGB format for an RGB one. A
-    /// producer that can choose should be offered the `zero_copy` modifiers
-    /// first.
-    pub fn dmabuf_format(&self) -> Result<DmaBufFormat> {
+    pub(crate) fn dmabuf_format(&self) -> Result<DmaBufFormat> {
         self.require_dmabuf()?;
-        let plan = self.input_plan()?;
+        let plan = &self.plan;
         let format = drm_format_of(plan.vk_format).ok_or_else(|| {
             PixelForgeError::InvalidInput(format!(
                 "DMA-BUF input: no DRM format for {:?}",
@@ -570,20 +519,9 @@ impl Encoder {
         })
     }
 
-    /// Make an image with one of `modifiers`, which a producer can write into
-    /// once [exported](DmaBufImage::export).
-    ///
-    /// For producers that write into buffers the consumer supplies, such as
-    /// `ext-image-copy-capture`. The image has the encoder's display size,
-    /// which is what such a protocol asks for. `modifiers` are the ones the
-    /// producer takes. The driver picks among those the encoder reads directly
-    /// (`zero_copy` in [`Self::dmabuf_format`]); only if there are none, among
-    /// those it can copy from, and then each frame is copied
-    /// ([`DmaBufImage::is_zero_copy`] says which). It fails if none of
-    /// `modifiers` can be allocated either way.
-    pub fn allocate_input(&self, modifiers: &[u64]) -> Result<DmaBufImage> {
+    pub(crate) fn allocate_input(&self, modifiers: &[u64]) -> Result<DmaBufImage> {
         self.require_dmabuf()?;
-        let plan = self.input_plan()?;
+        let plan = &self.plan;
         let format = drm_format_of(plan.vk_format).ok_or_else(|| {
             PixelForgeError::InvalidInput(format!(
                 "DMA-BUF input: no DRM format for {:?}",
@@ -623,24 +561,16 @@ impl Encoder {
         )
     }
 
-    /// Import a producer's DMA-BUF for this encoder to read.
-    ///
-    /// The buffer is checked here, once: a modifier the encoder reads directly
-    /// gives an image it does ([`DmaBufImage::is_zero_copy`]); one it can only
-    /// copy from gives an image each frame copies; any other fails. The format
-    /// must be the one [`Self::dmabuf_format`] names, or an RGB format that
-    /// differs from it only in whether the fourth channel is alpha. The size
-    /// must be at least the encoder's.
-    pub fn import(&self, buffer: &DmaBuf) -> Result<DmaBufImage> {
+    pub(crate) fn import(&self, buffer: &DmaBuf) -> Result<DmaBufImage> {
         self.require_dmabuf()?;
-        let plan = self.input_plan()?;
+        let plan = &self.plan;
         if vk_format_of(buffer.format) != Some(plan.vk_format) {
             return Err(PixelForgeError::InvalidInput(format!(
                 "DMA-BUF import: format {:#x} is not {:?}, which this encoder reads",
                 buffer.format, plan.vk_format
             )));
         }
-        let size = self.config().dimensions;
+        let size = self.size;
         if buffer.width < size.width || buffer.height < size.height {
             return Err(PixelForgeError::InvalidInput(format!(
                 "DMA-BUF import: {}x{} is smaller than the encoder's {}x{}",
@@ -691,7 +621,7 @@ impl Encoder {
         modifier: ModifierChoice<'_>,
         import: Option<&DmaBuf>,
     ) -> Result<DmaBufImage> {
-        let context = self.context();
+        let context = self.context;
         let device = context.device();
         let extent = match import {
             Some(buffer) => vk::Extent2D {
@@ -699,13 +629,12 @@ impl Encoder {
                 height: buffer.height,
             },
             None => vk::Extent2D {
-                width: self.config().dimensions.width,
-                height: self.config().dimensions.height,
+                width: self.size.width,
+                height: self.size.height,
             },
         };
-        let usage = Self::usage(access, import.is_none());
-        let profile = self.inner().common().profile.info();
-        let profiles = std::slice::from_ref(profile);
+        let usage = usage(access, import.is_none());
+        let profiles = self.profile.as_slice();
         let mut profile_list = vk::VideoProfileListInfoKHR::default().profiles(profiles);
         let mut external = vk::ExternalMemoryImageCreateInfo::default()
             .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
@@ -812,7 +741,7 @@ impl Encoder {
             format: drm,
             modifier,
             plane_count,
-            owner: (self.id(), self.generation()),
+            owner: self.owner,
             uses: Uses::default(),
         })
     }
@@ -824,7 +753,7 @@ impl Encoder {
         image: vk::Image,
         import: Option<&DmaBuf>,
     ) -> Result<vk::DeviceMemory> {
-        let context = self.context();
+        let context = self.context;
         let device = context.device();
         let requirements = unsafe { device.get_image_memory_requirements(image) };
         let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
@@ -905,6 +834,128 @@ impl Encoder {
             return Err(PixelForgeError::vulkan("vkBindImageMemory", e));
         }
         Ok(memory)
+    }
+}
+
+/// The image usage `access` needs, on an image to `export` or not.
+///
+/// An image made to be exported also gets `TRANSFER_DST`, the usage a
+/// producer writing into it needs. A driver may lay a buffer out
+/// differently by usage, and then follow its own layout over the one an
+/// importer gives it: NVIDIA's (615) pads LINEAR rows for `TRANSFER_DST`
+/// and not for `TRANSFER_SRC` alone, and a producer importing the
+/// unpadded export then writes every row in the wrong place.
+fn usage(access: Access, export: bool) -> vk::ImageUsageFlags {
+    let usage = match access {
+        Access::Encode => vk::ImageUsageFlags::VIDEO_ENCODE_SRC_KHR,
+        Access::Copy => vk::ImageUsageFlags::TRANSFER_SRC,
+        Access::Sample => vk::ImageUsageFlags::SAMPLED,
+    };
+    if export {
+        usage | vk::ImageUsageFlags::TRANSFER_DST
+    } else {
+        usage
+    }
+}
+
+impl Encoder {
+    fn input_plan(&self) -> Result<InputPlan> {
+        let config = self.config();
+        let rgb_format = match config.source {
+            Source::Rgb(rgb) => Some(rgb.format.vk_format()),
+            Source::Yuv => None,
+        };
+        let plan = match self.conversion() {
+            Conversion::None => {
+                if config.chroma_format == ChromaFormat::Yuv422 {
+                    return Err(PixelForgeError::InvalidInput(
+                        "DMA-BUF input: no 4:2:2 encode".to_string(),
+                    ));
+                }
+                InputPlan {
+                    vk_format: get_video_format(config.chroma_format, config.bit_depth),
+                    zero_copy: Access::Encode,
+                    fallback: Some(Access::Copy),
+                }
+            }
+            Conversion::Encoder => InputPlan {
+                vk_format: rgb_format.expect("an encoder conversion has an RGB source"),
+                zero_copy: Access::Encode,
+                fallback: Some(Access::Copy),
+            },
+            Conversion::Shader => InputPlan {
+                vk_format: rgb_format.expect("a shader conversion has an RGB source"),
+                zero_copy: Access::Sample,
+                fallback: None,
+            },
+        };
+        // A B-frame is encoded only once the frame after its group arrives.
+        // Read directly, it would keep the producer's buffer that long, and a
+        // compositor has few of them. Copied, the buffer is free at once.
+        Ok(match plan {
+            InputPlan {
+                zero_copy: Access::Encode,
+                vk_format,
+                ..
+            } if config.b_frames > 0 => InputPlan {
+                vk_format,
+                zero_copy: Access::Copy,
+                fallback: None,
+            },
+            plan => plan,
+        })
+    }
+
+    /// The reader of DMA-BUFs for this encoder.
+    fn reader(&self) -> Result<Reader<'_>> {
+        Ok(Reader {
+            context: self.context(),
+            size: vk::Extent2D {
+                width: self.config().dimensions.width,
+                height: self.config().dimensions.height,
+            },
+            profile: Some(*self.inner().common().profile.info()),
+            owner: (self.id(), self.generation()),
+            plan: self.input_plan()?,
+        })
+    }
+
+    /// The DRM format this encoder takes as a DMA-BUF, and what it can do
+    /// with each modifier the device knows for it.
+    ///
+    /// The format follows the [`Source`](crate::encoder::Source): the
+    /// encoder's YUV for a YUV source, the RGB format for an RGB one. A
+    /// producer that can choose should be offered the `zero_copy` modifiers
+    /// first.
+    pub fn dmabuf_format(&self) -> Result<DmaBufFormat> {
+        self.reader()?.dmabuf_format()
+    }
+
+    /// Make an image with one of `modifiers`, which a producer can write into
+    /// once [exported](DmaBufImage::export).
+    ///
+    /// For producers that write into buffers the consumer supplies, such as
+    /// `ext-image-copy-capture`. The image has the encoder's display size,
+    /// which is what such a protocol asks for. `modifiers` are the ones the
+    /// producer takes. The driver picks among those the encoder reads directly
+    /// (`zero_copy` in [`Self::dmabuf_format`]); only if there are none, among
+    /// those it can copy from, and then each frame is copied
+    /// ([`DmaBufImage::is_zero_copy`] says which). It fails if none of
+    /// `modifiers` can be allocated either way.
+    pub fn allocate_input(&self, modifiers: &[u64]) -> Result<DmaBufImage> {
+        self.reader()?.allocate_input(modifiers)
+    }
+
+    /// Import a producer's DMA-BUF for this encoder to read.
+    ///
+    /// The buffer is checked here, once: a modifier the encoder reads directly
+    /// gives an image it does ([`DmaBufImage::is_zero_copy`]); one it can only
+    /// copy from gives an image each frame copies; any other fails. The format
+    /// must be the one [`Self::dmabuf_format`] names, or an RGB format that
+    /// differs from it only in whether the fourth channel is alpha. The size
+    /// must be at least the encoder's.
+    pub fn import(&self, buffer: &DmaBuf) -> Result<DmaBufImage> {
+        self.reader()?.import(buffer)
     }
 
     /// Encode from a [`DmaBufImage`] this encoder made.

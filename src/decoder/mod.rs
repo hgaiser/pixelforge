@@ -430,13 +430,20 @@ pub enum DecodeStatus {
 pub(crate) type FrameReceiver = futures_channel::mpsc::UnboundedReceiver<Result<DecodedFrame>>;
 
 /// The codec-erased operations every codec decoder exposes.
-trait DecoderApi: Send {
+pub(crate) trait DecoderApi: Send {
     fn decode(&mut self, data: &[u8], pts: u64) -> Result<DecodeStatus>;
     fn reset(&mut self) -> Result<()>;
     fn flush(&mut self) -> Result<()>;
     fn finish(&mut self) -> Result<()>;
     fn take_frame_receiver(&mut self) -> Option<FrameReceiver>;
     fn picture_format(&self) -> Option<vk::Format>;
+    /// Only PyroWave has an active-block mask.
+    #[cfg_attr(not(feature = "pyrowave"), allow(dead_code))]
+    fn set_active_blocks(&mut self, _mask: &[u32]) -> Result<()> {
+        Err(PixelForgeError::InvalidInput(
+            "only a PyroWave decoder takes an active-block mask".to_string(),
+        ))
+    }
 }
 
 /// Video decoder supporting multiple codecs.
@@ -500,6 +507,51 @@ impl Decoder {
                 &config,
             )),
         };
+        let rx = inner
+            .take_frame_receiver()
+            .expect("a fresh decoder still owns its frame channel");
+        Ok(Decoder {
+            sink: DecodeSink { inner },
+            source: DecodeSource { rx },
+        })
+    }
+
+    /// Create a decoder for [PyroWave](crate::pyrowave), with the same
+    /// interface as the video codecs: packets in through
+    /// [`decode`](DecodeSink::decode), [`DecodedFrame`]s out.
+    ///
+    /// Needs a context that runs PyroWave (see
+    /// [`VideoContextBuilder::require_pyrowave`](crate::VideoContextBuilder::require_pyrowave)),
+    /// not a video queue. The size and chroma come from the stream; packets
+    /// before its first start-of-frame header return
+    /// [`DecodeStatus::NeedsKeyframe`], and a frame whose start-of-frame
+    /// header comes after its first blocks loses those blocks. A change of
+    /// size or chroma starts a new [`generation`](DecodedFrame::generation).
+    ///
+    /// Packets of a frame can come in any order, each one a whole number of
+    /// blocks ([`PyroWaveFrame::packets`](crate::pyrowave::PyroWaveFrame::packets)).
+    /// A frame is decoded as soon as all of it has arrived, or with blocks
+    /// missing when the next frame starts to arrive (or at
+    /// [`flush`](DecodeSink::flush)), as
+    /// [`PyroWaveDecodeConfig::partial`](crate::pyrowave::PyroWaveDecodeConfig::partial)
+    /// allows. Every frame is a keyframe, and its `display_order` is 0: frames
+    /// come out in the order they complete. A frame's pts is the one given
+    /// with its first packet.
+    ///
+    /// The frames are NV12 or P010 (or their 4:4:4 forms), in `GENERAL`
+    /// layout, with `SAMPLED` and `TRANSFER_SRC` usage and plane views
+    /// allowed. They are written on the compute queue and shared with the
+    /// transfer queue and the consumer queue family.
+    ///
+    /// The decode waits for the GPU, so the frame is on the source when
+    /// [`decode`](DecodeSink::decode) returns [`DecodeStatus::Decoded`].
+    #[cfg(feature = "pyrowave")]
+    pub fn new_pyrowave(
+        context: VideoContext,
+        config: crate::pyrowave::PyroWaveDecodeConfig,
+    ) -> Result<Self> {
+        let mut inner: Box<dyn DecoderApi> =
+            Box::new(crate::pyrowave::stream::Backend::new(context, config)?);
         let rx = inner
             .take_frame_receiver()
             .expect("a fresh decoder still owns its frame channel");
@@ -651,6 +703,17 @@ impl DecodeSink {
     /// negotiated from the stream's profile).
     pub fn picture_format(&self) -> Option<vk::Format> {
         self.inner.picture_format()
+    }
+
+    /// For a PyroWave decoder, the encoder's
+    /// [`active_block_mask`](crate::pyrowave::PyroWaveFrame::active_block_mask)
+    /// of the frame being collected, sent alongside it: blocks it marks empty
+    /// do not count as lost when a frame with blocks missing is judged. It
+    /// applies until that frame is decoded or dropped. An error for the video
+    /// codecs.
+    #[cfg(feature = "pyrowave")]
+    pub fn set_pyrowave_active_blocks(&mut self, mask: &[u32]) -> Result<()> {
+        self.inner.set_active_blocks(mask)
     }
 }
 

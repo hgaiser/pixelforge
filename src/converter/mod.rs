@@ -308,6 +308,16 @@ impl ColorConverterConfig {
     }
 }
 
+/// Where a conversion writes its YUV.
+#[derive(Clone, Copy)]
+enum Target {
+    /// An encoder's multi-planar input image, left in `VIDEO_ENCODE_SRC_KHR`.
+    Video(vk::Image),
+    /// A luma image and an interleaved chroma image, in `GENERAL`.
+    #[cfg(feature = "pyrowave")]
+    Planes { luma: vk::Image, chroma: vk::Image },
+}
+
 /// GPU-based color format converter.
 ///
 /// Uses Vulkan compute shaders to convert RGB/BGR formats to YUV.
@@ -673,6 +683,52 @@ impl ColorConverter {
         waits: &[vk::SemaphoreSubmitInfo<'static>],
         extra_signals: &[vk::SemaphoreSubmitInfo<'static>],
     ) -> Result<TimelinePoint> {
+        self.convert(
+            src_image,
+            ownership,
+            Target::Video(target_image),
+            waits,
+            extra_signals,
+        )
+    }
+
+    /// As [`Self::convert_with`], into two single-plane images in `GENERAL`
+    /// layout rather than a video image: `luma`, and `chroma` with the two
+    /// chroma samples interleaved (`R8G8` or `R16G16`). For the semi-planar
+    /// outputs only, and with nothing video about it: PyroWave reads these
+    /// in a context that may have no video at all.
+    #[cfg(feature = "pyrowave")]
+    pub(crate) fn convert_into_planes(
+        &mut self,
+        src_image: vk::Image,
+        ownership: SourceOwnership,
+        luma: vk::Image,
+        chroma: vk::Image,
+        waits: &[vk::SemaphoreSubmitInfo<'static>],
+        extra_signals: &[vk::SemaphoreSubmitInfo<'static>],
+    ) -> Result<TimelinePoint> {
+        if self.config.output_format == OutputFormat::I420 {
+            return Err(PixelForgeError::InvalidInput(
+                "I420 has three planes, not a luma and an interleaved chroma plane".to_string(),
+            ));
+        }
+        self.convert(
+            src_image,
+            ownership,
+            Target::Planes { luma, chroma },
+            waits,
+            extra_signals,
+        )
+    }
+
+    fn convert(
+        &mut self,
+        src_image: vk::Image,
+        ownership: SourceOwnership,
+        target: Target,
+        waits: &[vk::SemaphoreSubmitInfo<'static>],
+        extra_signals: &[vk::SemaphoreSubmitInfo<'static>],
+    ) -> Result<TimelinePoint> {
         // Before anything is reused, and before the previous view goes.
         self.wait_idle()?;
         let src_view = self.create_src_view(src_image)?;
@@ -820,69 +876,115 @@ impl ColorConverter {
                 &[],
             );
 
-            // Transition target image (encoder's input) to TRANSFER_DST layout.
-            // The encoder's init clears the input image and leaves it in
-            // VIDEO_ENCODE_SRC_KHR, so we must use that (not UNDEFINED) as the
-            // old layout on every frame, including the first.
-            let target_barrier_to_transfer = vk::ImageMemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
-                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                .old_layout(vk::ImageLayout::VIDEO_ENCODE_SRC_KHR)
-                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                .image(target_image)
-                .subresource_range(vk::ImageSubresourceRange {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    base_mip_level: 0,
-                    level_count: 1,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                });
+            match target {
+                Target::Video(target_image) => {
+                    // Transition target image (encoder's input) to TRANSFER_DST layout.
+                    // The encoder's init clears the input image and leaves it in
+                    // VIDEO_ENCODE_SRC_KHR, so we must use that (not UNDEFINED) as the
+                    // old layout on every frame, including the first.
+                    let target_barrier_to_transfer = vk::ImageMemoryBarrier::default()
+                        .src_access_mask(
+                            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                        )
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .old_layout(vk::ImageLayout::VIDEO_ENCODE_SRC_KHR)
+                        .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                        .image(target_image)
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            base_mip_level: 0,
+                            level_count: 1,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        });
 
-            device.cmd_pipeline_barrier(
-                self.command_buffer,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[target_barrier_to_transfer],
-            );
+                    device.cmd_pipeline_barrier(
+                        self.command_buffer,
+                        vk::PipelineStageFlags::ALL_COMMANDS,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[target_barrier_to_transfer],
+                    );
 
-            // Copy buffer to target image - use per-plane copies for multi-planar formats.
-            let copy_regions = self.build_buffer_to_image_copy_regions();
+                    // Copy buffer to target image - use per-plane copies for multi-planar formats.
+                    let copy_regions = self.build_buffer_to_image_copy_regions();
 
-            device.cmd_copy_buffer_to_image(
-                self.command_buffer,
-                self.output_buffer,
-                target_image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &copy_regions,
-            );
+                    device.cmd_copy_buffer_to_image(
+                        self.command_buffer,
+                        self.output_buffer,
+                        target_image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &copy_regions,
+                    );
 
-            // Transition target image to VIDEO_ENCODE_SRC_KHR layout for encoding.
-            let target_barrier_to_encode = vk::ImageMemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                .dst_access_mask(vk::AccessFlags::empty())
-                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                .new_layout(vk::ImageLayout::VIDEO_ENCODE_SRC_KHR)
-                .image(target_image)
-                .subresource_range(vk::ImageSubresourceRange {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    base_mip_level: 0,
-                    level_count: 1,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                });
+                    // Transition target image to VIDEO_ENCODE_SRC_KHR layout for encoding.
+                    let target_barrier_to_encode = vk::ImageMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::empty())
+                        .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                        .new_layout(vk::ImageLayout::VIDEO_ENCODE_SRC_KHR)
+                        .image(target_image)
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            base_mip_level: 0,
+                            level_count: 1,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        });
 
-            device.cmd_pipeline_barrier(
-                self.command_buffer,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[target_barrier_to_encode],
-            );
+                    device.cmd_pipeline_barrier(
+                        self.command_buffer,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[target_barrier_to_encode],
+                    );
+                }
+                #[cfg(feature = "pyrowave")]
+                Target::Planes { luma, chroma } => {
+                    // The planes stay in GENERAL, where copies may write
+                    // them; earlier reads of them finish first.
+                    let to_copy = [vk::MemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                        .src_access_mask(vk::AccessFlags2::MEMORY_READ)
+                        .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+                        .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
+                    self.context.sync2().cmd_pipeline_barrier2(
+                        self.command_buffer,
+                        &vk::DependencyInfo::default().memory_barriers(&to_copy),
+                    );
+                    let regions = self.build_buffer_to_image_copy_regions();
+                    for (region, image) in regions.into_iter().zip([luma, chroma]) {
+                        let region = vk::BufferImageCopy {
+                            image_subresource: vk::ImageSubresourceLayers {
+                                aspect_mask: vk::ImageAspectFlags::COLOR,
+                                ..region.image_subresource
+                            },
+                            ..region
+                        };
+                        device.cmd_copy_buffer_to_image(
+                            self.command_buffer,
+                            self.output_buffer,
+                            image,
+                            vk::ImageLayout::GENERAL,
+                            &[region],
+                        );
+                    }
+                    let to_read = [vk::MemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                        .dst_access_mask(vk::AccessFlags2::MEMORY_READ)];
+                    self.context.sync2().cmd_pipeline_barrier2(
+                        self.command_buffer,
+                        &vk::DependencyInfo::default().memory_barriers(&to_read),
+                    );
+                }
+            }
 
             // Transition the source back to GENERAL for reuse, handing it back
             // to its owner if it has one.

@@ -120,6 +120,36 @@ fn create_app_device(
     if reqs.unified_image_layouts {
         info = info.push(&mut unified);
     }
+    #[cfg(feature = "pyrowave")]
+    let mut float16 = vk::PhysicalDeviceShaderFloat16Int8Features::default()
+        .shader_float16(features.shader_float16);
+    #[cfg(feature = "pyrowave")]
+    let mut storage8 = vk::PhysicalDevice8BitStorageFeatures::default()
+        .storage_buffer8_bit_access(features.storage_buffer8_bit_access);
+    #[cfg(feature = "pyrowave")]
+    let mut storage16 = vk::PhysicalDevice16BitStorageFeatures::default()
+        .storage_buffer16_bit_access(features.storage_buffer16_bit_access);
+    #[cfg(feature = "pyrowave")]
+    let mut subgroup_size = vk::PhysicalDeviceSubgroupSizeControlFeatures::default()
+        .subgroup_size_control(features.subgroup_size_control)
+        .compute_full_subgroups(features.compute_full_subgroups);
+    #[cfg(feature = "pyrowave")]
+    let core = vk::PhysicalDeviceFeatures {
+        shader_int16: features.shader_int16.into(),
+        shader_storage_image_write_without_format: features
+            .shader_storage_image_write_without_format
+            .into(),
+        ..Default::default()
+    };
+    #[cfg(feature = "pyrowave")]
+    if features.shader_float16 {
+        info = info
+            .push(&mut float16)
+            .push(&mut storage8)
+            .push(&mut storage16)
+            .push(&mut subgroup_size)
+            .enabled_features(&core);
+    }
     let device = unsafe { instance.create_device(physical_device, &info, None)? };
     Ok(AppDevice {
         entry,
@@ -536,5 +566,100 @@ fn encode_and_decode_on_one_adopted_device() -> Result<(), Box<dyn std::error::E
     let expected = decode_all(&own, &stream)?;
     assert_eq!(actual.len(), ENCODE_FRAMES as usize, "frame count");
     assert!(actual == expected, "the adopted decode differs");
+    Ok(())
+}
+
+/// PyroWave alone on a Vulkan 1.1 device: no codec, so no video queue, and
+/// every feature from the requirements. The frames must be the same bytes as
+/// on a context pixelforge made itself, since it is the same GPU running the
+/// same shaders.
+#[cfg(feature = "pyrowave")]
+#[test]
+#[ignore = "requires a device that runs PyroWave"]
+fn pyrowave_on_a_vulkan_1_1_device() -> Result<(), Box<dyn std::error::Error>> {
+    use pixelforge::pyrowave::{
+        PyroWaveChroma, PyroWaveConfig, PyroWaveDecoder, PyroWaveEncoder, PyroWavePlaneFormat,
+        PyroWavePlanes,
+    };
+
+    common::init_logging();
+    let own = VideoContextBuilder::new()
+        .require_pyrowave()
+        .enable_validation(validation_requested())
+        .build()?;
+    let (entry, instance) = instance_1_1()?;
+    let physical_device = same_gpu(&instance, &own);
+    let builder = VideoContextBuilder::new().require_pyrowave();
+    let reqs = builder.device_requirements(&entry, &instance, physical_device)?;
+    assert!(reqs.queues.encode.is_none() && reqs.queues.decode.is_none());
+    assert!(!reqs.extensions.contains(&ash::khr::video_queue::NAME));
+    let app = create_app_device(entry, instance, physical_device, &reqs)?;
+    let adopted = builder.build_from_existing(
+        app.entry.clone(),
+        app.instance.clone(),
+        app.physical_device,
+        app.device.clone(),
+    )?;
+    assert!(adopted.supports_pyrowave());
+    // DMA-BUF input works there as on a context pixelforge made.
+    #[cfg(feature = "dmabuf")]
+    {
+        let config = PyroWaveConfig::new(640, 360, PyroWaveChroma::Yuv420);
+        let own_format = PyroWaveEncoder::new(own.clone(), config)?.dmabuf_format();
+        let adopted_format = PyroWaveEncoder::new(adopted.clone(), config)?.dmabuf_format();
+        assert_eq!(own_format.is_ok(), adopted_format.is_ok());
+        if let (Ok(own), Ok(adopted)) = (own_format, adopted_format) {
+            assert_eq!(own.modifiers.len(), adopted.modifiers.len());
+        }
+    }
+
+    let (width, height, chroma) = (640, 360, PyroWaveChroma::Yuv420);
+    let format = PyroWavePlaneFormat::Unorm8;
+    let frame: Vec<u8> = (0..width * height * 3 / 2)
+        .map(|i| ((i % width) ^ (i / width)) as u8)
+        .collect();
+    let run = |context: &VideoContext| -> Result<(Vec<u8>, Vec<u8>), Box<dyn std::error::Error>> {
+        let mut planes = PyroWavePlanes::new(context, width, height, chroma, format)?;
+        planes.upload(&frame)?;
+        let mut encoder =
+            PyroWaveEncoder::new(context.clone(), PyroWaveConfig::new(width, height, chroma))?;
+        let encoded = encoder.encode_planes(&planes)?;
+        let mut decoder = PyroWaveDecoder::new(context.clone(), width, height, chroma, format)?;
+        decoder.push_packet(encoded.data())?;
+        let decoded = decoder.decode()?.download()?;
+        Ok((encoded.into_data(), decoded))
+    };
+    let (own_frame, own_decoded) = run(&own)?;
+    let (adopted_frame, adopted_decoded) = run(&adopted)?;
+    assert_eq!(own_frame, adopted_frame);
+    assert_eq!(own_decoded, adopted_decoded);
+
+    // Through the shared Decoder, as two-plane 4:4:4 frames, which need the
+    // YCbCr features the requirements ask for.
+    assert!(reqs.features.sampler_ycbcr_conversion);
+    if reqs.features.ycbcr_2plane_444_formats {
+        let chroma = PyroWaveChroma::Yuv444;
+        let frame444: Vec<u8> = (0..width * height * 3).map(|i| (i % 253) as u8).collect();
+        let decode444 = |context: &VideoContext| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+            let mut planes = PyroWavePlanes::new(context, width, height, chroma, format)?;
+            planes.upload(&frame444)?;
+            let mut encoder =
+                PyroWaveEncoder::new(context.clone(), PyroWaveConfig::new(width, height, chroma))?;
+            let encoded = encoder.encode_planes(&planes)?;
+            let mut decoder = pixelforge::decoder::Decoder::new_pyrowave(
+                context.clone(),
+                pixelforge::pyrowave::PyroWaveDecodeConfig::default(),
+            )?;
+            decoder.decode(encoded.data(), 0)?;
+            let pixelforge::decoder::FramePoll::Frame(frame) = decoder.try_next_frame()? else {
+                return Err("no frame".into());
+            };
+            let downloaded = pixelforge::YuvDownloader::new(context)?.download(&frame)?;
+            Ok([downloaded.y, downloaded.uv].concat())
+        };
+        assert_eq!(decode444(&own)?, decode444(&adopted)?);
+    }
+    drop(adopted);
+    drop(app);
     Ok(())
 }
