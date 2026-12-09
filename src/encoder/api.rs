@@ -78,11 +78,13 @@ impl<C: VideoCodec> EncoderApi for CodecEncoder<C> {
 /// frames into the stream's YUV. Frames go in through [`Encoder::submit`],
 /// whatever the conversion.
 pub struct Encoder {
+    /// Declared before `inner` so `ColorConverter::drop` waits on the compute
+    /// queue before `inner` destroys the input images it may still be writing.
+    converter: Option<ColorConverter>,
     inner: Box<dyn EncoderApi>,
     context: VideoContext,
     config: EncodeConfig,
     conversion: Conversion,
-    converter: Option<ColorConverter>,
     /// Added to every packet's timestamps: the frames encoded before the
     /// codec encoder was last made again.
     pts_offset: u64,
