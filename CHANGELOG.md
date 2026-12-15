@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Fix H.264 streams that NVIDIA's driver broke after a loss of many references: it writes at most 8 memory management control operations, the one that ends the list included, and with more it leaves that one out, so decoders read the rest of the slice header from the wrong bit. A slice header now gets at most 7 besides that one; the rest go into the next reference frames.
+
 ## [0.15.0] - 03-12-2026
 
 ### Added

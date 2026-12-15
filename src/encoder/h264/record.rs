@@ -15,6 +15,12 @@ use tracing::debug;
 /// What a constant QP is raised by for a B-frame that is not a reference.
 const B_FRAME_QP_OFFSET: u32 = 2;
 
+/// The most memory management control operations one slice header gets,
+/// besides the one that ends them. NVIDIA's driver (620) writes at most 8
+/// entries, that one included: with more, it leaves it out, and the decoder
+/// reads the rest of the slice header from the wrong bit.
+const MAX_MARKING_OPERATIONS: usize = 7;
+
 impl H264 {
     pub(super) fn record(&mut self, common: &mut EncoderCommon, plan: &FramePlan) -> Result<()> {
         let is_idr = plan.is_idr();
@@ -47,9 +53,22 @@ impl H264 {
         // surviving reference. Only valid on a non-IDR reference picture (an IDR
         // resets the DPB on its own). Kept alive for the whole `record` call so
         // the pointer handed to the encoder stays valid.
+        //
+        // A frame writes at most `MAX_MARKING_OPERATIONS`; the rest wait for
+        // the next reference frame. A short-term reference the decoder keeps
+        // a little longer does no harm: the list says what the frame predicts
+        // from, and the decoder holds fewer references than it may right after
+        // the drop.
+        let written_markings = if !is_idr && is_reference {
+            self.pending_unmark_frame_nums
+                .len()
+                .min(MAX_MARKING_OPERATIONS)
+        } else {
+            0
+        };
         let mut ref_pic_marking_ops: Vec<ash::vk::native::StdVideoEncodeH264RefPicMarkingEntry> =
-            if !is_idr && is_reference && !self.pending_unmark_frame_nums.is_empty() {
-                self.pending_unmark_frame_nums
+            if written_markings > 0 {
+                self.pending_unmark_frame_nums[..written_markings]
                     .iter()
                     .map(|&tainted_frame_num| {
                         // CurrPicNum is frame_num for a (non-field) frame. A
@@ -426,7 +445,7 @@ impl H264 {
         // in `pending_unmark_frame_nums` so a retry re-emits them — otherwise the
         // encoder would silently desync from the decoder's reference state.
         if use_adaptive_marking {
-            self.pending_unmark_frame_nums.clear();
+            self.pending_unmark_frame_nums.drain(..written_markings);
         }
         Ok(())
     }

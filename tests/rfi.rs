@@ -13,6 +13,9 @@
 //!    reference re-signaling — H.264 MMCO, H.265 RPS, AV1 ref mapping — keeps the
 //!    decoder's DPB in sync with the encoder's).
 //!
+//! H.264 also runs with a window of 16 and loses 10 references, more marking
+//! operations than one slice header gets.
+//!
 //! Each codec runs without B-frames, and with a pyramid of three B-frames
 //! where the device has one (flat B-frames where it has only those). With
 //! B-frames, the recovery is checked by the absence of any keyframe after the
@@ -41,6 +44,10 @@ const INVALIDATE_AT: u64 = 12;
 /// Number of most-recent references to invalidate (must stay below the encoder's
 /// reference window so older references survive and recovery stays a P-frame).
 const INVALIDATE_COUNT: u64 = 2;
+/// The window of the wide run, and how many references it invalidates: more
+/// than the marking operations one H.264 slice header gets.
+const WIDE_WINDOW: u32 = 16;
+const WIDE_INVALIDATE_COUNT: u64 = 10;
 /// PSNR below this means the decoder desynced from the encoder after recovery.
 const MIN_PSNR: f64 = 30.0;
 /// How far below the worst frame before the loss a frame may be. B-frames
@@ -84,16 +91,25 @@ fn rfi() -> Result<(), Box<dyn std::error::Error>> {
         // Without B-frames, also run predicting from one reference (as a streaming
         // host may, to save encode time) and check that the rest of the window
         // still recovers.
-        let runs = [(None, None), (None, Some(1))]
+        // A wide window loses many references at once, more than the
+        // marking operations one H.264 slice header gets. AV1 holds at most
+        // 7 references, and only H.264 marks them one by one.
+        let wide = (codec == Codec::H264).then_some((None, None, true));
+        let runs = [(None, None, false), (None, Some(1), false)]
             .into_iter()
-            .chain(b_frames.map(|references| (Some(references), None)));
-        for (references, active) in runs {
-            let name = match (references, active) {
-                (None, None) => format!("{codec:?}"),
-                (None, Some(active)) => format!("{codec:?} predicting from {active}"),
-                (Some(references), _) => format!("{codec:?} B-frames {references:?}"),
+            .chain(wide)
+            .chain(b_frames.map(|references| (Some(references), None, false)));
+        for (references, active, wide) in runs {
+            let name = match (references, active, wide) {
+                (None, None, true) => {
+                    format!("{codec:?} losing {WIDE_INVALIDATE_COUNT} of {WIDE_WINDOW}")
+                }
+                (None, None, false) => format!("{codec:?}"),
+                (None, Some(active), _) => format!("{codec:?} predicting from {active}"),
+                (Some(references), _, _) => format!("{codec:?} B-frames {references:?}"),
             };
-            if let Err(e) = run_codec(&context, &dir, codec, references, active, &input_path) {
+            if let Err(e) = run_codec(&context, &dir, codec, references, active, wide, &input_path)
+            {
                 println!("{name}: FAIL: {e}");
                 failures.push(format!("{name}: {e}"));
             }
@@ -112,13 +128,15 @@ fn run_codec(
     codec: Codec,
     b_frames: Option<BFrameReferences>,
     active_references: Option<u32>,
+    wide: bool,
     input_path: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let ext = if codec == Codec::AV1 { "obu" } else { "bin" };
-    let suffix = match (b_frames, active_references) {
-        (Some(_), _) => "_b".to_string(),
-        (None, Some(active)) => format!("_active{active}"),
-        (None, None) => String::new(),
+    let suffix = match (b_frames, active_references, wide) {
+        (Some(_), _, _) => "_b".to_string(),
+        (None, Some(active), _) => format!("_active{active}"),
+        (None, None, true) => "_wide".to_string(),
+        (None, None, false) => String::new(),
     };
     let output_filename = dir
         .join(format!("output_rfi_{codec:?}{suffix}.{ext}"))
@@ -146,6 +164,14 @@ fn run_codec(
     let config = match active_references {
         Some(active) => config.with_active_reference_frames(active),
         None => config,
+    };
+    let (config, invalidate_count) = if wide {
+        (
+            config.with_max_reference_frames(WIDE_WINDOW),
+            WIDE_INVALIDATE_COUNT,
+        )
+    } else {
+        (config, INVALIDATE_COUNT)
     };
     // At most `b_frames` frames wait for their group, so with more futures
     // pending than that the oldest is ready (this also checks that claim).
@@ -192,7 +218,7 @@ fn run_codec(
         // Simulate the client losing the `INVALIDATE_COUNT` most recent frames
         // just before encoding frame `INVALIDATE_AT`.
         if i == INVALIDATE_AT {
-            let first_lost = INVALIDATE_AT - INVALIDATE_COUNT;
+            let first_lost = INVALIDATE_AT - invalidate_count;
             if !encoder.invalidate_reference_frames(first_lost) {
                 return Err("invalidation left no reference to recover from".into());
             }
@@ -252,7 +278,7 @@ fn run_codec(
     // A decoder that predicts from other pictures than the encoder did drifts
     // from there on, by a few dB at first. The frames before the loss say
     // what the quality is.
-    let before = &frames[..INVALIDATE_AT as usize - INVALIDATE_COUNT as usize];
+    let before = &frames[..(INVALIDATE_AT - invalidate_count) as usize];
     let worst_before = before.iter().copied().fold(f64::INFINITY, f64::min);
     for (index, frame) in frames.iter().enumerate() {
         if *frame < worst_before - MAX_DROP {
@@ -265,7 +291,7 @@ fn run_codec(
     }
 
     println!(
-        "{codec:?} {b_frames:?} {active_references:?}: PASS — recovered with a P-frame, full-stream PSNR {psnr:.2} dB"
+        "{codec:?} {b_frames:?} {active_references:?} wide {wide}: PASS — recovered with a P-frame, full-stream PSNR {psnr:.2} dB"
     );
     Ok(())
 }

@@ -192,6 +192,11 @@ not only the average: a decoder that predicts from other pictures than the
 encoder did loses a few dB from there on, which the average hides. That is
 how the H.264 P-frame after an invalidation was found to predict from the
 lost frames in a decoder (it had MMCO operations and no list modification).
+The H.264 run that loses 10 of 16 references found that NVIDIA's driver
+(620) writes at most 8 MMCO entries, the one that ends the list included,
+and with more leaves that one out: the rest of the slice header is then read
+from the wrong bit. A slice header gets at most 7 besides it
+(`MAX_MARKING_OPERATIONS`); the rest go into the next reference frames.
 
 B-frames (`EncodeConfig::with_b_frames`, `tests/b_frames.rs`, the `_b_frames`
 tests in `tests/roundtrip.rs`) are encoded later than they are submitted. The

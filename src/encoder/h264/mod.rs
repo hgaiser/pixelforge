@@ -47,9 +47,10 @@ pub(crate) struct H264 {
     /// How many references shown before it a B-frame predicts from. It
     /// predicts from one shown after it.
     b_l0_reference_count: u32,
-    /// `frame_num`s of references that the next reference frame marks
-    /// unused-for-reference (via MMCO) in its slice header, so the decoder's
-    /// DPB matches the encoder's.
+    /// `frame_num`s of references that the next reference frames mark
+    /// unused-for-reference (via MMCO) in their slice headers, so the
+    /// decoder's DPB matches the encoder's. A frame writes at most
+    /// `MAX_MARKING_OPERATIONS`; the rest wait for the next reference frame.
     pending_unmark_frame_nums: Vec<u32>,
     /// Profile IDC (cached for parameter-set recreation).
     profile_idc: u32,
