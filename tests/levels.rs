@@ -62,6 +62,7 @@ fn levels() -> Result<(), Box<dyn std::error::Error>> {
         case(Codec::H264, 3840, 2160, 120, None),
         case(Codec::H265, 1920, 1080, 120, Some(153)),
         case(Codec::H265, 2736, 1260, 120, Some(153)),
+        case(Codec::H265, 3840, 2160, 80, Some(156)),
         case(Codec::H265, 3840, 2160, 120, Some(156)),
     ];
 
@@ -157,6 +158,61 @@ fn run_case(
     .ok_or_else(|| format!("{summary}: unknown level"))?;
     if dpb > allowed {
         return Err(format!("{summary}: the level allows {allowed}").into());
+    }
+    match case.codec {
+        Codec::H264 => {
+            let timing_present = traced_value(&log, "timing_info_present_flag")
+                .ok_or("no timing_info_present_flag")?;
+            if timing_present != 1 {
+                return Err(format!(
+                    "{summary}: expected timing_info_present_flag=1, got {timing_present}"
+                )
+                .into());
+            }
+            let num_units =
+                traced_value(&log, "num_units_in_tick").ok_or("no num_units_in_tick")?;
+            let time_scale = traced_value(&log, "time_scale").ok_or("no time_scale")?;
+            if num_units == 0 || time_scale != case.frame_rate * 2 * num_units {
+                return Err(format!(
+                    "{summary}: expected H.264 timing {}/{} (2*fps), got time_scale={time_scale} num_units={num_units}",
+                    case.frame_rate * 2,
+                    1
+                )
+                .into());
+            }
+        }
+        Codec::H265 => {
+            for (flag, units_key, scale_key) in [
+                (
+                    "vui_timing_info_present_flag",
+                    "vui_num_units_in_tick",
+                    "vui_time_scale",
+                ),
+                (
+                    "vps_timing_info_present_flag",
+                    "vps_num_units_in_tick",
+                    "vps_time_scale",
+                ),
+            ] {
+                let present = traced_value(&log, flag)
+                    .ok_or_else(|| format!("{summary}: no {flag} in trace"))?;
+                if present != 1 {
+                    return Err(format!("{summary}: expected {flag}=1, got {present}").into());
+                }
+                let units = traced_value(&log, units_key)
+                    .ok_or_else(|| format!("{summary}: no {units_key} in trace"))?;
+                let scale = traced_value(&log, scale_key)
+                    .ok_or_else(|| format!("{summary}: no {scale_key} in trace"))?;
+                if units == 0 || scale != case.frame_rate * units {
+                    return Err(format!(
+                        "{summary}: expected {scale_key}/{units_key} = {}/1, got {scale}/{units}",
+                        case.frame_rate
+                    )
+                    .into());
+                }
+            }
+        }
+        Codec::AV1 => {}
     }
     Ok(summary)
 }
