@@ -38,6 +38,10 @@ pub(crate) struct StreamNeeds {
     /// The stream applies film grain (AV1), which needs an output image apart
     /// from the DPB slot for every slot.
     pub film_grain: bool,
+    /// The stream can show a picture again long after its decode (AV1's
+    /// `show_existing_frame`). Where the DPB and the output are distinct, that
+    /// needs an output image for every slot, as film grain does.
+    pub shows_old_pictures: bool,
 }
 
 /// What a codec decided the session should look like.
@@ -82,8 +86,11 @@ pub(crate) struct SessionPlan {
     /// One layered DPB image rather than one image per slot.
     pub use_layered_dpb: bool,
     pub dpb_usage: vk::ImageUsageFlags,
-    /// Create a film grain output image for every DPB slot.
-    pub film_grain: bool,
+    /// Create an output image for every DPB slot, apart from the slot itself:
+    /// for film grain, or for a stream that shows old pictures again when the
+    /// DPB and the output are distinct. No single distinct output image is
+    /// created then.
+    pub slot_outputs: bool,
     /// The Std header version the device reports for this profile.
     pub std_header_version: vk::ExtensionProperties,
     /// Bitstream buffer alignments the device requires, each at least one.
@@ -153,9 +160,22 @@ impl DecoderCommon {
             )));
         }
 
-        let coincide =
-            decode_flags.contains(vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_COINCIDE);
+        // A device may report both. Coincide is preferred then, since it is
+        // what lets a picture be handed over without a copy.
+        let distinct_offered =
+            decode_flags.contains(vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_DISTINCT);
+        let coincide = decode_flags
+            .contains(vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_COINCIDE)
+            && !(distinct_offered && prefer_distinct_output());
         debug!("{codec} decode capability flags: {:?}", decode_flags);
+        if !decode_flags.intersects(
+            vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_COINCIDE
+                | vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_DISTINCT,
+        ) {
+            return Err(PixelForgeError::NoSuitableDevice(format!(
+                "{codec} decode: device reports neither a coincident nor a distinct DPB"
+            )));
+        }
         let use_layered_dpb = !caps
             .flags
             .contains(vk::VideoCapabilityFlagsKHR::SEPARATE_REFERENCE_IMAGES);
@@ -296,12 +316,24 @@ impl DecoderCommon {
             view_formats,
             use_layered_dpb,
             dpb_usage,
-            film_grain: needs.film_grain,
+            slot_outputs: needs.film_grain || (needs.shows_old_pictures && !coincide),
             std_header_version: caps.std_header_version,
             bitstream_offset_alignment: caps.min_bitstream_buffer_offset_alignment.max(1),
             bitstream_size_alignment: caps.min_bitstream_buffer_size_alignment.max(1),
         })
     }
+}
+
+/// Whether to decode into a distinct output image on a device that reports
+/// both `DPB_AND_OUTPUT_COINCIDE` and `DPB_AND_OUTPUT_DISTINCT`.
+///
+/// For testing only: `PIXELFORGE_PREFER_DISTINCT_OUTPUT=1` exercises the
+/// distinct-output path on such a device, which would otherwise never take
+/// it. A device that reports only one mode is not affected. (NVIDIA 620
+/// reports only `COINCIDE`, and there a distinct output without film grain
+/// comes out all zeros.)
+fn prefer_distinct_output() -> bool {
+    std::env::var_os("PIXELFORGE_PREFER_DISTINCT_OUTPUT").is_some_and(|v| v == "1")
 }
 
 /// Query decode capabilities for a profile.

@@ -91,6 +91,17 @@ Which path a run took is in the debug log (`RUST_LOG=debug`), on the
 `<codec> decode session:` line (for example `H.264 decode session:`) as
 `pinnable=`.
 
+A device decodes either into the DPB slot itself (`coincide=true`) or into
+an output image apart from it (`DPB_AND_OUTPUT_DISTINCT`, which is all RADV
+reports for AV1 on an RX 9060 XT with Mesa 27, issue #70). In the distinct
+case, AV1 gives each slot an output image of its own (`slot_outputs=true`),
+as for film grain, because `show_existing_frame` shows a hidden frame long
+after its decode. NVIDIA (620) reports only
+`COINCIDE` and writes zeros into a distinct output without film grain, so
+that path has never run without film grain there; check it on RADV against
+dav1d (`aom_altref.obu` has hidden frames). On a device that reports both
+modes, `PIXELFORGE_PREFER_DISTINCT_OUTPUT=1` takes the distinct path.
+
 The render path has its own example. `sample_frame` reads decoded frames in a
 compute shader through a sampler-YCbCr conversion, which is the path that never
 copies anything, and writes RGBA:

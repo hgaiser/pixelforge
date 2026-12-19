@@ -152,17 +152,20 @@ pub(crate) struct DecodeSession {
     /// single-plane textures instead of needing a `VkSamplerYcbcrConversion`,
     /// which some shader toolchains cannot express at all.
     pub plane_views: bool,
-    /// Distinct decode output image, only when `!coincide`.
+    /// Distinct decode output image, only when `!coincide` and there are no
+    /// `slot_outputs`.
     pub output_image: Option<(vk::Image, vk::DeviceMemory, vk::ImageView)>,
-    /// One film grain output image per DPB slot, or none.
+    /// One output image per DPB slot, apart from the slot itself, or none.
     ///
-    /// Vulkan applies AV1 film grain only to a decode output that is not the
-    /// DPB slot, since the reference must stay grain-free. A frame with grain
-    /// is therefore decoded into its slot's grain image as well, and handed
-    /// out from there. One per slot rather than one in all, because
-    /// `show_existing_frame` can show a frame again long after its decode, and
-    /// it has to show the same grain.
-    pub grain_outputs: Vec<Arc<DpbImage>>,
+    /// AV1 needs them in two cases. Vulkan applies film grain only to a
+    /// decode output that is not the DPB slot, since the reference must stay
+    /// grain-free. And where the DPB and the output are distinct, a single
+    /// output image is overwritten by the next decode. Either way a frame is
+    /// decoded into its slot's output image and handed out from there. One per
+    /// slot rather than one in all, because `show_existing_frame` can show a
+    /// frame again long after its decode, also a frame that was never shown,
+    /// and it has to show the same picture.
+    pub slot_outputs: Vec<Arc<DpbImage>>,
     /// The profile everything in this session was created with.
     pub profile: DecodeProfile,
 }
@@ -175,15 +178,14 @@ impl DecodeSession {
         (entry.image, layer)
     }
 
-    /// The film grain output image of `slot`. Only for a session with film
-    /// grain.
-    pub fn grain_entry(&self, slot: u8) -> &Arc<DpbImage> {
-        &self.grain_outputs[slot as usize]
+    /// The output image of `slot`. Only for a session with slot outputs.
+    pub fn slot_output_entry(&self, slot: u8) -> &Arc<DpbImage> {
+        &self.slot_outputs[slot as usize]
     }
 
-    /// The view of `slot`'s film grain output image.
-    pub fn grain_view(&self, slot: u8) -> vk::ImageView {
-        self.grain_outputs[slot as usize].views[0]
+    /// The view of `slot`'s output image.
+    pub fn slot_output_view(&self, slot: u8) -> vk::ImageView {
+        self.slot_outputs[slot as usize].views[0]
     }
 
     /// The image backing `slot`, the array layer within it, and its view.
@@ -426,7 +428,7 @@ impl DecoderCommon {
                 .collect()
         };
 
-        let output_image = if plan.coincide {
+        let output_image = if plan.coincide || plan.slot_outputs {
             None
         } else {
             let output_params = VideoImageParams {
@@ -441,20 +443,20 @@ impl DecoderCommon {
             )?)
         };
 
-        let grain_outputs = if plan.film_grain {
+        let slot_outputs = if plan.slot_outputs {
             let mut usage =
                 vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR | vk::ImageUsageFlags::TRANSFER_SRC;
             if plan.sampleable {
                 usage |= vk::ImageUsageFlags::SAMPLED;
             }
-            let grain_params = VideoImageParams {
+            let output_params = VideoImageParams {
                 usage,
                 ..dpb_params
             };
             (0..plan.slot_count)
                 .map(|_| {
                     let (image, memory, view) =
-                        create_video_image(&self.context, &grain_params, profile_info)?;
+                        create_video_image(&self.context, &output_params, profile_info)?;
                     Ok(Arc::new(DpbImage {
                         context: self.context.clone(),
                         image,
@@ -492,13 +494,13 @@ impl DecoderCommon {
             sampleable: plan.sampleable,
             plane_views: plan.plane_views,
             output_image,
-            grain_outputs,
+            slot_outputs,
             profile,
         });
 
         tracing::debug!(
             "{} decode session: {}x{} {:?}, {} DPB slots ({} spare), \
-             layered={}, coincide={}, pinnable={}, sampleable={}, \
+             layered={}, coincide={}, slot_outputs={}, pinnable={}, sampleable={}, \
              plane_views={}, bitstream alignment {}/{} (offset/size)",
             plan.codec,
             plan.coded_width,
@@ -508,6 +510,7 @@ impl DecoderCommon {
             plan.spare_slots,
             plan.use_layered_dpb,
             plan.coincide,
+            plan.slot_outputs,
             plan.pinnable,
             plan.sampleable,
             plan.plane_views,
@@ -649,10 +652,10 @@ impl DecoderCommon {
         unsafe { sync2.cmd_pipeline_barrier2(self.decode_command_buffer(), &dependency) };
     }
 
-    /// Transition `slot`'s film grain output image into the layout
-    /// `vkCmdDecodeVideo` writes it in. Its old contents are discarded: the
-    /// slot is free, so nothing still shows them.
-    pub fn record_grain_barrier(&self, slot: u8) {
+    /// Transition `slot`'s output image into the layout `vkCmdDecodeVideo`
+    /// writes it in. Its old contents are discarded: the slot is free, so
+    /// nothing still shows them.
+    pub fn record_slot_output_barrier(&self, slot: u8) {
         let session = self.session.as_ref().expect("active session");
         let barrier = vk::ImageMemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
@@ -663,7 +666,7 @@ impl DecoderCommon {
             .new_layout(self.output_layout())
             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .image(session.grain_entry(slot).image)
+            .image(session.slot_output_entry(slot).image)
             .subresource_range(vk::ImageSubresourceRange {
                 aspect_mask: vk::ImageAspectFlags::COLOR,
                 base_mip_level: 0,
@@ -680,16 +683,15 @@ impl DecoderCommon {
         };
     }
 
-    /// Point `picture` at its slot's film grain output image instead of the
-    /// slot itself.
-    pub fn use_grain_output(&self, picture: &mut DecodedPicture) {
+    /// Point `picture` at its slot's output image instead of the slot itself.
+    pub fn use_slot_output(&self, picture: &mut DecodedPicture) {
         let session = self.session.as_ref().expect("active session");
-        let entry = session.grain_entry(picture.slot);
+        let entry = session.slot_output_entry(picture.slot);
         picture.image = entry.image;
         picture.image_view = entry.views[0];
         picture.layout = self.output_layout();
         picture.array_layer = 0;
-        picture.film_grain = true;
+        picture.slot_output = true;
     }
 
     /// The decode command buffer of the picture currently being recorded.
@@ -774,14 +776,21 @@ impl DecoderCommon {
         let generation = self.generation;
         let session = self.session.as_mut().expect("a picture was just decoded");
         session.dpb_slot_written[slot as usize] = true;
-        let (image, image_view, layout, array_layer) = if session.coincide {
+        let (image, image_view, layout, array_layer, slot_output) = if session.coincide {
             let (image, layer) = session.dpb_image_for_slot(slot);
-            (image, session.dpb_entry(slot).2, picture_layout, layer)
+            (
+                image,
+                session.dpb_entry(slot).2,
+                picture_layout,
+                layer,
+                false,
+            )
+        } else if let Some((image, _, view)) = session.output_image {
+            (image, view, output_layout, 0, false)
         } else {
-            let (image, _, view) = session
-                .output_image
-                .expect("non-coincide implies output image");
-            (image, view, output_layout, 0)
+            // Distinct, with an output image for every slot.
+            let entry = session.slot_output_entry(slot);
+            (entry.image, entry.views[0], output_layout, 0, true)
         };
         DecodedPicture {
             slot,
@@ -799,7 +808,7 @@ impl DecoderCommon {
             pts,
             display_order,
             is_keyframe,
-            film_grain: false,
+            slot_output,
         }
     }
 

@@ -162,6 +162,7 @@ impl H265Decoder {
             reorder_depth,
             output_depth: self.output_depth,
             film_grain: false,
+            shows_old_pictures: false,
         };
         let mut h265_caps = vk::VideoDecodeH265CapabilitiesKHR::default();
         let plan = self

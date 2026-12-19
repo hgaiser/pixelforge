@@ -60,10 +60,14 @@ pub(crate) struct Av1Decoder {
     std_sequence: Option<Box<StdSequenceHeader>>,
     /// DPB slots in the current session.
     slot_count: usize,
-    /// Which DPB slots hold a frame decoded with film grain, whose output is
-    /// in the slot's grain image. A `show_existing_frame` of it shows that
-    /// image again.
-    grain_applied: [bool; MAX_DPB_SLOTS as usize],
+    /// The current session decodes into an output image apart from the DPB
+    /// (`DPB_AND_OUTPUT_DISTINCT`), so every frame goes to its slot's output
+    /// image.
+    distinct: bool,
+    /// Which DPB slots hold a frame whose output is in the slot's output
+    /// image: one decoded with film grain, or any frame in a distinct
+    /// session. A `show_existing_frame` of it shows that image again.
+    in_slot_output: [bool; MAX_DPB_SLOTS as usize],
 
     /// Shown frames since the last key frame, which is the display order: AV1
     /// shows frames in the order the stream gives them.
@@ -83,7 +87,8 @@ impl Av1Decoder {
             active: None,
             std_sequence: None,
             slot_count: 0,
-            grain_applied: [false; MAX_DPB_SLOTS as usize],
+            distinct: false,
+            in_slot_output: [false; MAX_DPB_SLOTS as usize],
             shown_since_key: 0,
             records: (0..DECODE_PIPELINE_DEPTH)
                 .map(|_| DecodeRecord::new(Av1Picture::default()))
@@ -154,18 +159,16 @@ impl Av1Decoder {
             reorder_depth: 0,
             output_depth: self.output_depth,
             film_grain: seq.film_grain_params_present,
+            shows_old_pictures: true,
         };
         let mut av1_caps = vk::VideoDecodeAV1CapabilitiesKHR::default();
         let plan = self
             .common
             .plan_session(profile.info(), &mut av1_caps, &needs)?;
-        if !plan.coincide {
-            // A frame shown again by `show_existing_frame` is read from its DPB
-            // slot, which only a coincident DPB hands out.
-            return Err(PixelForgeError::NoSuitableDevice(
-                "AV1 decode: needs a device whose DPB and output images coincide".to_string(),
-            ));
-        }
+        // A frame shown again by `show_existing_frame` is read from its DPB
+        // slot, or from its slot's own output image where the DPB and the
+        // output are distinct.
+        self.distinct = !plan.coincide;
         self.slot_count = plan.slot_count;
         let std_seq = Box::new(StdSequenceHeader::new(&seq));
         self.common
@@ -292,8 +295,8 @@ impl Av1Decoder {
                 self.shown_since_key,
                 is_key,
             );
-            if self.grain_applied[slot as usize] {
-                self.common.use_grain_output(&mut picture);
+            if self.in_slot_output[slot as usize] {
+                self.common.use_slot_output(&mut picture);
             }
             self.shown_since_key += 1;
             self.parser.commit_frame(None)?;
@@ -309,14 +312,16 @@ impl Av1Decoder {
             .map(|t| &tu[t.offset..t.offset + t.size])
             .collect();
         let (buffer_range, offsets) = self.common.stage_slices(&tile_data, &[])?;
-        let grain = header.film_grain.apply_grain;
+        // With grain, the output must not be the reference picture, which
+        // stays grain-free.
+        let to_slot_output = header.film_grain.apply_grain || self.distinct;
         self.common.record_barriers(slot);
-        if grain {
-            self.common.record_grain_barrier(slot);
+        if to_slot_output {
+            self.common.record_slot_output_barrier(slot);
         }
-        self.record_decode(frame, slot, buffer_range, &offsets, grain)?;
+        self.record_decode(frame, slot, buffer_range, &offsets, to_slot_output)?;
         self.common.submit_decode()?;
-        self.grain_applied[slot as usize] = grain;
+        self.in_slot_output[slot as usize] = to_slot_output;
 
         let size = &header.frame_size;
         let is_key = header.frame_type == FrameType::Key;
@@ -331,8 +336,8 @@ impl Av1Decoder {
             self.shown_since_key,
             is_key && header.show_frame,
         );
-        if grain {
-            self.common.use_grain_output(&mut picture);
+        if to_slot_output {
+            self.common.use_slot_output(&mut picture);
         }
         self.parser.commit_frame(Some(slot))?;
         if !header.show_frame {
@@ -369,7 +374,7 @@ impl Av1Decoder {
         slot: u8,
         buffer_range: u64,
         offsets: &[u32],
-        grain: bool,
+        to_slot_output: bool,
     ) -> Result<()> {
         let header = &frame.header;
         let active = self.common.session.as_ref().expect("active");
@@ -441,13 +446,7 @@ impl Av1Decoder {
             bitstream_range: buffer_range,
             setup_slot: slot,
             setup_view: active.dpb_entry(slot).2,
-            // With grain, the output must not be the reference picture, which
-            // stays grain-free.
-            output_view: if grain {
-                Some(active.grain_view(slot))
-            } else {
-                active.output_image.map(|(_, _, view)| view)
-            },
+            output_view: to_slot_output.then(|| active.slot_output_view(slot)),
             setup_std,
         });
         self.common.record_coding(record);
@@ -470,7 +469,7 @@ impl CodecDecoder for Av1Decoder {
 
     fn reset(&mut self) {
         self.parser.reset();
-        self.grain_applied.fill(false);
+        self.in_slot_output.fill(false);
         self.shown_since_key = 0;
     }
 

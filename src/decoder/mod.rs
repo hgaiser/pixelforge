@@ -43,8 +43,8 @@
 //! - **AV1**: low-overhead OBU streams (the format of `.obu` files, IVF and
 //!   MP4), not Annex B; operating point 0. Monochrome streams and 12-bit are
 //!   rejected. Film grain is applied, which takes a second image for every DPB
-//!   slot. A device whose DPB and output images do not coincide is not
-//!   supported.
+//!   slot. Where the DPB and the output images are distinct, every frame
+//!   is decoded into an output image of its own slot in the same way.
 
 /// Annex B start-code framing, shared by H.264 and H.265.
 pub(crate) mod annexb;

@@ -203,6 +203,7 @@ impl H264Decoder {
             reorder_depth,
             output_depth: self.output_depth,
             film_grain: false,
+            shows_old_pictures: false,
         };
         let mut h264_caps = vk::VideoDecodeH264CapabilitiesKHR::default();
         let plan = self
