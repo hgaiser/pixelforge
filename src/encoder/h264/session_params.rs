@@ -100,6 +100,7 @@ impl H264 {
             );
         // Avoid HRD with zeroed bitrates (device loss on some drivers).
         vui_flags.set_nal_hrd_parameters_present_flag(0);
+        vui_flags.set_timing_info_present_flag(1);
         vui_flags.set_bitstream_restriction_flag(1);
 
         let vui = ash::vk::native::StdVideoH264SequenceParameterSetVui {
@@ -112,8 +113,9 @@ impl H264 {
             colour_primaries: desc.color_primaries,
             transfer_characteristics: desc.transfer_characteristics,
             matrix_coefficients: desc.matrix_coefficients,
-            num_units_in_tick: 0,
-            time_scale: 0,
+            // H.264 §E.2.1: frame rate = time_scale / (2 * num_units_in_tick).
+            num_units_in_tick: config.frame_rate.denominator.max(1),
+            time_scale: config.frame_rate.numerator.max(1).saturating_mul(2),
             max_num_reorder_frames: reorder_delay,
             max_dec_frame_buffering: dpb_frames,
             chroma_sample_loc_type_top_field: 0,
