@@ -1,8 +1,8 @@
 //! H.264 per-frame encode recording: builds the StdVideo* graph for one frame
 //! and submits it. This is the part that genuinely differs from the other codecs.
 
-use super::lists::{b_frame_lists, p_frame_list_modifications};
-use super::{H264, ReferenceInfo};
+use super::lists::{ListPicture, b_frame_lists, p_frame_list_modifications};
+use super::{H264, Marking, ReferenceInfo};
 
 use crate::encoder::codec::{EncodeCommands, EncoderCommon, FramePlan, RateControlPlan};
 use crate::encoder::gop::ReferencePattern;
@@ -47,50 +47,41 @@ impl H264 {
 
         let rc = RateControlPlan::for_frame(&common.config, 26, plan, B_FRAME_QP_OFFSET, 51);
 
-        // Reference frame invalidation: emit MMCO "unmark short-term" operations
-        // for references dropped since the last frame, so the decoder evicts the
-        // same pictures we did and its default reference list re-anchors to the
-        // surviving reference. Only valid on a non-IDR reference picture (an IDR
-        // resets the DPB on its own). Kept alive for the whole `record` call so
-        // the pointer handed to the encoder stays valid.
+        // The markings since the last reference frame: references dropped
+        // (by invalidation, by the window, by B-frames that are of no more
+        // use), and the anchor of acknowledged references, so the decoder
+        // holds the same pictures the encoder does. Only valid on a non-IDR
+        // reference picture (an IDR resets the DPB on its own). Kept alive for
+        // the whole `record` call so the pointer handed to the encoder stays
+        // valid.
         //
-        // A frame writes at most `MAX_MARKING_OPERATIONS`; the rest wait for
-        // the next reference frame. A short-term reference the decoder keeps
-        // a little longer does no harm: the list says what the frame predicts
-        // from, and the decoder holds fewer references than it may right after
-        // the drop.
+        // A candidate of acknowledged references marks itself as a long-term
+        // reference.
+        let candidate_index = (is_reference
+            && self
+                .references
+                .takes_candidate(plan.pyramid_level(), is_idr))
+        .then(|| self.candidate_index());
+        // The markings this frame writes; the rest wait for the next
+        // reference frame. A short-term reference the decoder keeps a little
+        // longer does no harm: every list says what it predicts from, and the
+        // decoder holds fewer references than it may right after the drop.
         let written_markings = if !is_idr && is_reference {
-            self.pending_unmark_frame_nums
+            let candidate_operations = if candidate_index.is_some() { 2 } else { 0 };
+            self.pending_marking
                 .len()
-                .min(MAX_MARKING_OPERATIONS)
+                .min(MAX_MARKING_OPERATIONS - candidate_operations)
         } else {
             0
         };
         let mut ref_pic_marking_ops: Vec<ash::vk::native::StdVideoEncodeH264RefPicMarkingEntry> =
-            if written_markings > 0 {
-                self.pending_unmark_frame_nums[..written_markings]
-                    .iter()
-                    .map(|&tainted_frame_num| {
-                        // CurrPicNum is frame_num for a (non-field) frame. A
-                        // short-term ref's PicNumX is its FrameNumWrap; a tainted
-                        // frame_num greater than the current one has wrapped past
-                        // MaxFrameNum (256 here, log2_max_frame_num_minus4 = 4).
-                        let curr = frame_num as i32;
-                        let mut pic_num_x = tainted_frame_num as i32;
-                        if pic_num_x > curr {
-                            pic_num_x -= 256;
-                        }
-                        let diff = (curr - pic_num_x).max(1);
-                        ash::vk::native::StdVideoEncodeH264RefPicMarkingEntry {
-                            memory_management_control_operation:
-                                ash::vk::native::StdVideoH264MemMgmtControlOp_STD_VIDEO_H264_MEM_MGMT_CONTROL_OP_UNMARK_SHORT_TERM,
-                            difference_of_pic_nums_minus1: (diff - 1) as u16,
-                            long_term_pic_num: 0,
-                            long_term_frame_idx: 0,
-                            max_long_term_frame_idx_plus1: 0,
-                        }
-                    })
-                    .collect()
+            if !is_idr && is_reference {
+                marking_operations(
+                    frame_num,
+                    self.max_frame_num(),
+                    &self.pending_marking[..written_markings],
+                    candidate_index,
+                )
             } else {
                 Vec::new()
             };
@@ -196,18 +187,27 @@ impl H264 {
         // the marking only takes effect after the frame. So it names its
         // references.
         let mut list0_modifications: Vec<ash::vk::native::StdVideoEncodeH264RefListModEntry> =
-            if !is_idr && !is_b && use_adaptive_marking {
-                let frame_nums: Vec<u32> = list0.iter().map(|r| r.codec.frame_num).collect();
-                p_frame_list_modifications(frame_num, &frame_nums, 256)
+            // With acknowledged references the list is always named: the
+            // long-term references come after every short-term one in the
+            // initial list, and a decoder that lost frames can hold others.
+            if !is_idr && !is_b && (use_adaptive_marking || self.references.holds_acknowledged()) {
+                let pictures: Vec<ListPicture> = list0
+                    .iter()
+                    .map(|r| match self.long_term_index(r) {
+                        Some(index) => ListPicture::LongTerm(index),
+                        None => ListPicture::ShortTerm(r.codec.frame_num),
+                    })
+                    .collect();
+                p_frame_list_modifications(frame_num, &pictures, self.max_frame_num())
                     .into_iter()
                     .map(|op| ash::vk::native::StdVideoEncodeH264RefListModEntry {
-                        modification_of_pic_nums_idc: if op.add {
-                            ash::vk::native::StdVideoH264ModificationOfPicNumsIdc_STD_VIDEO_H264_MODIFICATION_OF_PIC_NUMS_IDC_SHORT_TERM_ADD
-                        } else {
-                            ash::vk::native::StdVideoH264ModificationOfPicNumsIdc_STD_VIDEO_H264_MODIFICATION_OF_PIC_NUMS_IDC_SHORT_TERM_SUBTRACT
+                        modification_of_pic_nums_idc: match op.long_term_pic_num {
+                            Some(_) => ash::vk::native::StdVideoH264ModificationOfPicNumsIdc_STD_VIDEO_H264_MODIFICATION_OF_PIC_NUMS_IDC_LONG_TERM,
+                            None if op.add => ash::vk::native::StdVideoH264ModificationOfPicNumsIdc_STD_VIDEO_H264_MODIFICATION_OF_PIC_NUMS_IDC_SHORT_TERM_ADD,
+                            None => ash::vk::native::StdVideoH264ModificationOfPicNumsIdc_STD_VIDEO_H264_MODIFICATION_OF_PIC_NUMS_IDC_SHORT_TERM_SUBTRACT,
                         },
                         abs_diff_pic_num_minus1: op.abs_diff_pic_num_minus1,
-                        long_term_pic_num: 0,
+                        long_term_pic_num: op.long_term_pic_num.unwrap_or(0) as u16,
                     })
                     .collect()
             } else {
@@ -314,14 +314,6 @@ impl H264 {
             .base_array_layer(0)
             .image_view_binding(common.dpb_image_views[common.current_dpb_slot as usize]);
 
-        let std_reference_info_flags = ash::vk::native::StdVideoEncodeH264ReferenceInfoFlags {
-            _bitfield_align_1: [],
-            _bitfield_1: ash::vk::native::StdVideoEncodeH264ReferenceInfoFlags::new_bitfield_1(
-                0, // used_for_long_term_reference
-                0, // reserved
-            ),
-        };
-
         // Vectors hold the data so pointers into them stay stable.
         let mut l0_resources = Vec::with_capacity(used_references.len());
         let mut l0_std_infos = Vec::with_capacity(used_references.len());
@@ -334,13 +326,15 @@ impl H264 {
                     .base_array_layer(0)
                     .image_view_binding(common.dpb_image_views[ref_info.dpb_slot as usize]),
             );
+            let long_term = self.long_term_index(ref_info);
             l0_std_infos.push(ash::vk::native::StdVideoEncodeH264ReferenceInfo {
-                flags: std_reference_info_flags,
+                flags: reference_info_flags(long_term.is_some()),
                 primary_pic_type: ref_info.codec.pic_type,
                 FrameNum: ref_info.codec.frame_num,
                 PicOrderCnt: ref_info.poc,
-                long_term_pic_num: 0,
-                long_term_frame_idx: 0,
+                // A frame's long-term picture number is its index.
+                long_term_pic_num: long_term.unwrap_or(0) as u16,
+                long_term_frame_idx: long_term.unwrap_or(0) as u16,
                 temporal_id: 0,
             });
         }
@@ -368,12 +362,12 @@ impl H264 {
 
         // Reference info for the setup slot (this frame).
         let std_reference_info = ash::vk::native::StdVideoEncodeH264ReferenceInfo {
-            flags: std_reference_info_flags,
+            flags: reference_info_flags(candidate_index.is_some()),
             primary_pic_type: picture_type,
             FrameNum: frame_num,
             PicOrderCnt: pic_order_cnt,
-            long_term_pic_num: 0,
-            long_term_frame_idx: 0,
+            long_term_pic_num: candidate_index.unwrap_or(0) as u16,
+            long_term_frame_idx: candidate_index.unwrap_or(0) as u16,
             temporal_id: 0,
         };
 
@@ -442,10 +436,17 @@ impl H264 {
         })?;
         // Clear the unmark queue only after the encode is committed to the GPU.
         // If any fallible step above had failed, the MMCO ops would still live
-        // in `pending_unmark_frame_nums` so a retry re-emits them — otherwise the
+        // in `pending_marking` so a retry re-emits them — otherwise the
         // encoder would silently desync from the decoder's reference state.
         if use_adaptive_marking {
-            self.pending_unmark_frame_nums.drain(..written_markings);
+            for marking in self.pending_marking.drain(..written_markings) {
+                if let Marking::UnmarkLongTerm(index) = marking {
+                    self.long_term[index as usize] = None;
+                }
+            }
+            if let Some(index) = candidate_index {
+                self.long_term[index as usize] = Some(plan.encode_index);
+            }
         }
         Ok(())
     }
@@ -522,4 +523,83 @@ impl H264 {
             .consecutive_b_frame_count(config.b_frames.min(gop_frame_count - 1))
             .flags(vk::VideoEncodeH264RateControlFlagsKHR::REGULAR_GOP | pattern)
     }
+}
+
+/// The flags of a reference's information: whether it is long-term.
+fn reference_info_flags(long_term: bool) -> ash::vk::native::StdVideoEncodeH264ReferenceInfoFlags {
+    ash::vk::native::StdVideoEncodeH264ReferenceInfoFlags {
+        _bitfield_align_1: [],
+        _bitfield_1: ash::vk::native::StdVideoEncodeH264ReferenceInfoFlags::new_bitfield_1(
+            long_term as u32, // used_for_long_term_reference
+            0,                // reserved
+        ),
+    }
+}
+
+/// The memory management control operations for `pending`, in a reference
+/// frame with `frame_num`, and for `candidate_index` when the frame is the
+/// candidate of acknowledged references, which marks itself as a long-term
+/// reference with that index.
+fn marking_operations(
+    frame_num: u32,
+    max_frame_num: u32,
+    pending: &[Marking],
+    candidate_index: Option<u32>,
+) -> Vec<ash::vk::native::StdVideoEncodeH264RefPicMarkingEntry> {
+    use ash::vk::native::*;
+    // CurrPicNum is frame_num for a (non-field) frame. A short-term
+    // reference's PicNumX is its FrameNumWrap; a frame_num greater than the
+    // current one has wrapped past MaxFrameNum.
+    let difference = |other: u32| {
+        let current = frame_num as i32;
+        let mut pic_num_x = other as i32;
+        if pic_num_x > current {
+            pic_num_x -= max_frame_num as i32;
+        }
+        ((current - pic_num_x).max(1) - 1) as u16
+    };
+    let entry = |operation, difference_of_pic_nums_minus1, index: u32, max_plus1| {
+        StdVideoEncodeH264RefPicMarkingEntry {
+            memory_management_control_operation: operation,
+            difference_of_pic_nums_minus1,
+            // A frame's long-term picture number is its index.
+            long_term_pic_num: index as u16,
+            long_term_frame_idx: index as u16,
+            max_long_term_frame_idx_plus1: max_plus1,
+        }
+    };
+    let mut operations = Vec::with_capacity(pending.len() + 2);
+    for marking in pending {
+        operations.push(match *marking {
+            Marking::UnmarkShortTerm(other) => entry(
+                StdVideoH264MemMgmtControlOp_STD_VIDEO_H264_MEM_MGMT_CONTROL_OP_UNMARK_SHORT_TERM,
+                difference(other),
+                0,
+                0,
+            ),
+            Marking::UnmarkLongTerm(index) => entry(
+                StdVideoH264MemMgmtControlOp_STD_VIDEO_H264_MEM_MGMT_CONTROL_OP_UNMARK_LONG_TERM,
+                0,
+                index,
+                0,
+            ),
+        });
+    }
+    if let Some(index) = candidate_index {
+        // No long-term index is allowed after an IDR until the most is set.
+        // Each candidate sets it again, in case the frame that did was lost.
+        operations.push(entry(
+            StdVideoH264MemMgmtControlOp_STD_VIDEO_H264_MEM_MGMT_CONTROL_OP_SET_MAX_LONG_TERM_INDEX,
+            0,
+            0,
+            2,
+        ));
+        operations.push(entry(
+            StdVideoH264MemMgmtControlOp_STD_VIDEO_H264_MEM_MGMT_CONTROL_OP_MARK_CURRENT_AS_LONG_TERM,
+            0,
+            index,
+            0,
+        ));
+    }
+    operations
 }

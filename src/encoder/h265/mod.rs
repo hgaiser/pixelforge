@@ -67,7 +67,10 @@ impl VideoCodec for H265 {
             self.references.clear();
             // All DPB slots become inactive at the start of a coded video sequence.
             common.dpb_slot_active.fill(false);
-        } else if plan.is_reference() {
+        } else {
+            self.references.expire(plan.encode_index);
+        }
+        if !plan.is_idr() && plan.is_reference() {
             // A reference frame makes the B-frame references of its level
             // and below of no more use. Its reference picture set leaves
             // them out, which is what makes a decoder drop them.
@@ -94,16 +97,19 @@ impl VideoCodec for H265 {
         if !plan.is_reference() {
             return;
         }
-        self.references.insert(Reference {
-            dpb_slot: common.current_dpb_slot,
-            poc: plan.pic_order_cnt(),
-            display_order: plan.display_order,
-            encode_index: plan.encode_index,
-            level: plan.pyramid_level(),
-            codec: H265Reference {
-                pic_type: picture_type(plan),
+        self.references.insert(
+            Reference {
+                dpb_slot: common.current_dpb_slot,
+                poc: plan.pic_order_cnt(),
+                display_order: plan.display_order,
+                encode_index: plan.encode_index,
+                level: plan.pyramid_level(),
+                codec: H265Reference {
+                    pic_type: picture_type(plan),
+                },
             },
-        });
+            plan.is_idr(),
+        );
         common.current_dpb_slot = self.references.free_slot(common.dpb_slot_count, None);
     }
 
@@ -118,6 +124,16 @@ impl VideoCodec for H265 {
         // required.
         self.references.invalidate(first_lost_display_order);
         !self.references.is_empty()
+    }
+
+    fn takes_candidate(&self, level: u8, is_idr: bool) -> bool {
+        self.references.takes_candidate(level, is_idr)
+    }
+
+    fn acknowledge_reference(&mut self, display_order: u64) {
+        // Each frame's reference picture set names every reference held, so
+        // one that is dropped here is dropped in the decoder too.
+        self.references.acknowledge(display_order);
     }
 
     fn create_session_params(

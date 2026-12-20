@@ -210,7 +210,16 @@ impl H265 {
             sps_seq_parameter_set_id: 0,
             bit_depth_luma_minus8: bit_depth_minus8,
             bit_depth_chroma_minus8: bit_depth_minus8,
-            log2_max_pic_order_cnt_lsb_minus4: 4,
+            // A decoder that lost frames finds the POC of the next frame
+            // from the last one it has, which works across fewer than
+            // `MaxPicOrderCntLsb / 2` POC values: 64 frames with 8 bits. With
+            // acknowledged references a recovery can follow a longer loss, so
+            // the POC has 16 bits then.
+            log2_max_pic_order_cnt_lsb_minus4: if self.references.holds_acknowledged() {
+                12
+            } else {
+                4
+            },
             log2_min_luma_coding_block_size_minus3: min_cb_log2_size_y - 3,
             log2_diff_max_min_luma_coding_block_size: ctb_log2_size_y - min_cb_log2_size_y,
             log2_min_luma_transform_block_size_minus2: log2_min_transform_block_size - 2,

@@ -80,6 +80,10 @@ impl H264 {
             caps: &caps,
             align_unit: MB_SIZE,
             max_reference_window: 32,
+            // `frame_num` counts reference frames modulo 256 (65536 with
+            // acknowledged references), and a marking operation names a
+            // reference by its distance in it.
+            max_reference_age: 240,
             max_dpb_pictures: Some(&max_dpb_pictures),
             max_frame_references: h264_caps.max_p_picture_l0_reference_count as usize,
             bitstream_buffer_size,
@@ -100,11 +104,13 @@ impl H264 {
         let codec = H264 {
             frame_num_syntax: 0,
             idr_pic_id: 0,
-            references: ReferenceSet::new(reference_window),
+            references: ReferenceSet::new(reference_window)
+                .with_acknowledgements(init.acknowledgements),
             reference_window,
             active_reference_count,
             b_l0_reference_count,
-            pending_unmark_frame_nums: Vec::new(),
+            pending_marking: Vec::new(),
+            long_term: [None; 2],
             profile_idc,
             preferred_entropy_cabac,
             max_level_idc,

@@ -83,6 +83,9 @@ impl H265 {
             caps: &caps,
             align_unit: CTB_SIZE,
             max_reference_window: 15,
+            // The same limit as H.264, which is well within the 16-bit POC
+            // distances a reference picture set can name.
+            max_reference_age: 240,
             max_dpb_pictures: Some(&max_dpb_pictures),
             max_frame_references: h265_caps.max_p_picture_l0_reference_count as usize,
             bitstream_buffer_size,
@@ -114,7 +117,8 @@ impl H265 {
 
         let codec = H265 {
             header_data: None,
-            references: ReferenceSet::new(reference_window),
+            references: ReferenceSet::new(reference_window)
+                .with_acknowledgements(init.acknowledgements),
             active_reference_count,
             b_l0_reference_count,
             profile_idc,

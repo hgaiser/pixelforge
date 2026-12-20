@@ -3,6 +3,7 @@
 use super::{H264, level};
 
 use crate::encoder::codec::EncoderCommon;
+use crate::encoder::references::ACKNOWLEDGED_SLOTS;
 use crate::encoder::resources::get_encoded_session_params;
 use crate::encoder::{BitDepth, ChromaFormat, ColorDescription};
 use crate::error::{PixelForgeError, Result};
@@ -72,7 +73,15 @@ impl H264 {
         let max_active = self.active_reference_count() as u8;
         // The decoder's sliding window holds as many frames as the encoder
         // keeps, so older ones survive for reference frame invalidation.
-        let window = self.reference_window() as u8 + common.gop.b_reference_count() as u8;
+        // The candidate and the anchor of acknowledged references are held
+        // on top of the window.
+        let acknowledged = if self.references.holds_acknowledged() {
+            ACKNOWLEDGED_SLOTS as u8
+        } else {
+            0
+        };
+        let window =
+            self.reference_window() as u8 + common.gop.b_reference_count() as u8 + acknowledged;
         // With B-frames a decoder has to hold frames back to show them in
         // order, and the POC no longer follows from the decode order.
         let reorder_delay = common.gop.reorder_delay() as u8;
@@ -132,7 +141,7 @@ impl H264 {
             seq_parameter_set_id: 0,
             bit_depth_luma_minus8,
             bit_depth_chroma_minus8,
-            log2_max_frame_num_minus4: 4,
+            log2_max_frame_num_minus4: (self.log2_max_frame_num() - 4) as u8,
             pic_order_cnt_type,
             offset_for_non_ref_pic: 0,
             offset_for_top_to_bottom_field: 0,

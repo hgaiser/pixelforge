@@ -60,6 +60,9 @@ impl Av1 {
             // DPB slot index in 0..=7 (the range the [u8; 8] order-hint array
             // and `1 << slot` refresh mask can represent).
             max_reference_window: 7,
+            // The order hint has 8 bits: a reference more than 127 frames
+            // back looks like one in the future.
+            max_reference_age: 120,
             max_dpb_pictures: None,
             // Inter frames use single-reference prediction, so each may name
             // at most this many references, and only names in the mask.
@@ -103,7 +106,8 @@ impl Av1 {
         let codec = Av1 {
             frame_num: 0,
             header_data: None,
-            references: ReferenceSet::new(reference_window),
+            references: ReferenceSet::new(reference_window)
+                .with_acknowledgements(init.acknowledgements),
             active_reference_count,
             single_reference_name_mask: av1_caps.single_reference_name_mask,
             bidirectional_reference_name_mask: av1_caps.bidirectional_compound_reference_name_mask,

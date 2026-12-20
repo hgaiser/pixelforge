@@ -37,6 +37,7 @@ pub(crate) trait EncoderApi: Send {
     fn flush(&mut self) -> Result<()>;
     fn request_idr(&mut self);
     fn invalidate_reference_frames(&mut self, first_lost_display_order: u64) -> bool;
+    fn acknowledge_reference(&mut self, display_order: u64);
     fn set_color(&mut self, color: StreamColor) -> Result<()>;
     fn set_rate_control(&mut self, rate_control: RateControl);
 }
@@ -62,6 +63,9 @@ impl<C: VideoCodec> EncoderApi for CodecEncoder<C> {
     }
     fn invalidate_reference_frames(&mut self, first_lost_display_order: u64) -> bool {
         CodecEncoder::invalidate_reference_frames(self, first_lost_display_order)
+    }
+    fn acknowledge_reference(&mut self, display_order: u64) {
+        CodecEncoder::acknowledge_reference(self, display_order)
     }
     fn set_color(&mut self, color: StreamColor) -> Result<()> {
         CodecEncoder::set_color(self, color)
@@ -516,6 +520,21 @@ impl Encoder {
     pub fn invalidate_reference_frames(&mut self, first_lost_display_order: u64) -> bool {
         let local = first_lost_display_order.saturating_sub(self.pts_offset);
         self.inner.invalidate_reference_frames(local)
+    }
+
+    /// The client decoded the frame shown at `display_order` (its `pts`),
+    /// whose packet had
+    /// [`EncodedPacket::asks_acknowledgement`](super::EncodedPacket::asks_acknowledgement)
+    /// set. The encoder keeps that frame as the anchor that
+    /// [`Self::invalidate_reference_frames`] can recover from. See
+    /// [`EncodeConfig::with_acknowledged_references`].
+    ///
+    /// Any other frame is ignored: one acknowledged before, one the encoder
+    /// has let go, or one that did not ask.
+    pub fn acknowledge_reference(&mut self, display_order: u64) {
+        if let Some(local) = display_order.checked_sub(self.pts_offset) {
+            self.inner.acknowledge_reference(local);
+        }
     }
 
     /// Change what the frames are and what the stream says about its

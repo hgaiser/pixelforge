@@ -164,7 +164,10 @@ impl VideoCodec for Av1 {
         if is_key {
             self.frame_num = 0;
             self.references.clear();
-        } else if plan.is_reference() {
+        } else {
+            self.references.expire(plan.encode_index);
+        }
+        if !is_key && plan.is_reference() {
             // A reference frame makes the B-frame references of its level
             // and below of no more use. They go out of the list, and their
             // frame buffers are taken by later frames.
@@ -210,14 +213,17 @@ impl VideoCodec for Av1 {
         } else {
             ash::vk::native::StdVideoAV1FrameType_STD_VIDEO_AV1_FRAME_TYPE_INTER
         };
-        self.references.insert(Reference {
-            dpb_slot: common.current_dpb_slot,
-            poc: plan.pic_order_cnt(),
-            display_order: plan.display_order,
-            encode_index: plan.encode_index,
-            level: plan.pyramid_level(),
-            codec: Av1Reference { frame_type },
-        });
+        self.references.insert(
+            Reference {
+                dpb_slot: common.current_dpb_slot,
+                poc: plan.pic_order_cnt(),
+                display_order: plan.display_order,
+                encode_index: plan.encode_index,
+                level: plan.pyramid_level(),
+                codec: Av1Reference { frame_type },
+            },
+            plan.is_idr(),
+        );
 
         // Round-robin over the frame buffers, skipping the ones in use.
         let next = (common.current_dpb_slot + 1) % common.dpb_slot_count as u8;
@@ -234,6 +240,16 @@ impl VideoCodec for Av1 {
         // here is enough for the decoder to follow.
         self.references.invalidate(first_lost_display_order);
         !self.references.is_empty()
+    }
+
+    fn takes_candidate(&self, level: u8, is_idr: bool) -> bool {
+        self.references.takes_candidate(level, is_idr)
+    }
+
+    fn acknowledge_reference(&mut self, display_order: u64) {
+        // Each frame names its references explicitly, so a frame buffer that
+        // is let go here is simply not named again.
+        self.references.acknowledge(display_order);
     }
 
     fn create_session_params(

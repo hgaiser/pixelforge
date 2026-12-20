@@ -27,16 +27,25 @@ pub(super) fn b_frame_lists(pocs: &[i32], current: i32) -> (Vec<usize>, Vec<usiz
     (l0, l1)
 }
 
-/// One `ref_pic_list_modification` operation on a short-term reference:
+/// One `ref_pic_list_modification` operation. On a short-term reference:
 /// whether the picture number goes up from the one before, and by how much,
-/// less 1.
+/// less 1. On a long-term reference: its `long_term_pic_num`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ListModification {
     pub add: bool,
     pub abs_diff_pic_num_minus1: u16,
+    pub long_term_pic_num: Option<u32>,
 }
 
-/// The operations that make `frame_nums`, in this order, the start of
+/// A reference to put in a list: a short-term one by its `frame_num`, a
+/// long-term one by its `long_term_pic_num`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ListPicture {
+    ShortTerm(u32),
+    LongTerm(u32),
+}
+
+/// The operations that make `pictures`, in this order, the start of
 /// `RefPicList0` of a P-frame with `current_frame_num`, whatever its initial
 /// list is.
 ///
@@ -45,17 +54,28 @@ pub(super) struct ListModification {
 /// starts with the B-frame references, which the next P-frame does not
 /// predict from. Each operation names a picture by its number relative to
 /// the picture before (clause 8.2.4.3.1), the first relative to the current
-/// picture.
+/// picture. A long-term picture is named by its own number, and the short-term
+/// one after it relative to the short-term one before it (clause 8.2.4.3.2).
 pub(super) fn p_frame_list_modifications(
     current_frame_num: u32,
-    frame_nums: &[u32],
+    pictures: &[ListPicture],
     max_frame_num: u32,
 ) -> Vec<ListModification> {
     let current = current_frame_num as i32;
     let mut predicted = current;
-    frame_nums
+    pictures
         .iter()
-        .map(|&frame_num| {
+        .map(|&picture| {
+            let frame_num = match picture {
+                ListPicture::ShortTerm(frame_num) => frame_num,
+                ListPicture::LongTerm(long_term_pic_num) => {
+                    return ListModification {
+                        add: false,
+                        abs_diff_pic_num_minus1: 0,
+                        long_term_pic_num: Some(long_term_pic_num),
+                    };
+                }
+            };
             // `PicNum`: a frame number above the current one is from before
             // the last wrap.
             let mut pic_num = frame_num as i32;
@@ -67,6 +87,7 @@ pub(super) fn p_frame_list_modifications(
             ListModification {
                 add: diff > 0,
                 abs_diff_pic_num_minus1: (diff.unsigned_abs().max(1) - 1) as u16,
+                long_term_pic_num: None,
             }
         })
         .collect()
@@ -80,18 +101,42 @@ mod tests {
     fn modifications_skip_the_b_frame_references() {
         // I0(0) P4(1) B2(2), then P8 with frame_num 3 predicts from P4 and
         // I0: 3 - 2 = 1, then 1 - 1 = 0.
-        let ops = p_frame_list_modifications(3, &[1, 0], 256);
+        let ops = p_frame_list_modifications(
+            3,
+            &[ListPicture::ShortTerm(1), ListPicture::ShortTerm(0)],
+            256,
+        );
         let sub = |n| ListModification {
             add: false,
             abs_diff_pic_num_minus1: n,
+            long_term_pic_num: None,
         };
         assert_eq!(ops, [sub(1), sub(0)]);
     }
 
     #[test]
+    fn a_long_term_picture_does_not_move_the_prediction() {
+        // Current frame_num 10: P9, the anchor, then P7. After the anchor,
+        // P7 is named relative to P9.
+        let ops = p_frame_list_modifications(
+            10,
+            &[
+                ListPicture::ShortTerm(9),
+                ListPicture::LongTerm(0),
+                ListPicture::ShortTerm(7),
+            ],
+            256,
+        );
+        assert_eq!(ops[0].abs_diff_pic_num_minus1, 0);
+        assert_eq!(ops[1].long_term_pic_num, Some(0));
+        assert_eq!(ops[2].abs_diff_pic_num_minus1, 1);
+        assert!(!ops[2].add);
+    }
+
+    #[test]
     fn modifications_follow_a_frame_num_wrap() {
         // Current frame_num 1 after a wrap: 255 is picture number -1.
-        let ops = p_frame_list_modifications(1, &[255], 256);
+        let ops = p_frame_list_modifications(1, &[ListPicture::ShortTerm(255)], 256);
         assert_eq!(ops[0].abs_diff_pic_num_minus1, 1);
         assert!(!ops[0].add);
     }

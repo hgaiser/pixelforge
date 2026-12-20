@@ -23,6 +23,7 @@ use crate::encoder::pipeline::{
     Delivery, EncodeFuture, EncodePipeline, PipelineConfig, SlotPacketMetadata,
 };
 use crate::encoder::profile::EncodeProfile;
+use crate::encoder::references::{ACKNOWLEDGED_SLOTS, Acknowledgements};
 use crate::encoder::resources::{
     EncoderTeardown, UploadParams, align_up, allocate_session_memory, create_command_resources,
     create_dpb_images, destroy_encoder_resources, end_timestamp, get_video_format, lcm,
@@ -534,6 +535,9 @@ pub(crate) struct HiddenFrame {
     pub frame_type: FrameType,
     /// The packet that shows the frame.
     pub show_packet: Vec<u8>,
+    /// Whether the client is asked to acknowledge the frame, which it does
+    /// once the packet that shows it is decoded.
+    pub asks_acknowledgement: bool,
     /// When the frame was submitted, for the packet's latency.
     pub submitted: std::time::Instant,
 }
@@ -773,6 +777,15 @@ pub(crate) trait VideoCodec: Sized + Send {
         first_lost_display_order: u64,
     ) -> bool;
 
+    /// Whether the reference frame of `level` encoded next becomes the
+    /// candidate for an acknowledgement (see
+    /// [`ReferenceSet::takes_candidate`](crate::encoder::references::ReferenceSet::takes_candidate)).
+    fn takes_candidate(&self, level: u8, is_idr: bool) -> bool;
+
+    /// The client decoded the frame shown at `display_order` (see
+    /// [`ReferenceSet::acknowledge`](crate::encoder::references::ReferenceSet::acknowledge)).
+    fn acknowledge_reference(&mut self, display_order: u64);
+
     /// Build the codec parameter sets and create Vulkan session parameters.
     /// Used at init and by `set_color`.
     fn create_session_params(
@@ -939,6 +952,7 @@ impl<C: VideoCodec> CodecEncoder<C> {
                 data: hidden.show_packet,
                 frame_type: hidden.frame_type,
                 is_recovery_frame: false,
+                asks_acknowledgement: hidden.asks_acknowledgement,
                 pts: hidden.display_order,
                 dts: hidden.display_order as i64,
                 stats: EncodedPacketStats {
@@ -969,9 +983,15 @@ impl<C: VideoCodec> CodecEncoder<C> {
         let is_recovery_frame = !plan.hidden
             && std::mem::take(&mut self.common.recovery_pending)
             && plan.frame_type() != FrameType::Idr;
+        // Decided after `begin_picture`, which can let a candidate go.
+        let asks_acknowledgement = plan.is_reference()
+            && self
+                .codec
+                .takes_candidate(plan.pyramid_level(), plan.is_idr());
         self.common.set_pending_metadata(SlotPacketMetadata {
             frame_type: plan.frame_type(),
             is_recovery_frame,
+            asks_acknowledgement: asks_acknowledgement && !plan.hidden,
             pts: plan.display_order,
             // With hidden frames the packets are in display order.
             dts: if C::HIDDEN_FRAMES {
@@ -992,6 +1012,7 @@ impl<C: VideoCodec> CodecEncoder<C> {
                 display_order: plan.display_order,
                 frame_type: plan.frame_type(),
                 show_packet: self.codec.show_packet(plan, dpb_slot),
+                asks_acknowledgement,
                 submitted,
             });
         }
@@ -1042,6 +1063,12 @@ impl<C: VideoCodec> CodecEncoder<C> {
             tracing::warn!("Encoding the IDR after lost references failed: {e}");
         }
         false
+    }
+
+    /// The client decoded the frame shown at `display_order`, which asked
+    /// for an acknowledgement. See [`crate::Encoder::acknowledge_reference`].
+    pub fn acknowledge_reference(&mut self, display_order: u64) {
+        self.codec.acknowledge_reference(display_order);
     }
 
     /// Rebuild session parameters with a new stream colour; the next frame is
@@ -1133,6 +1160,9 @@ pub(crate) struct CommonInitRequest<'a> {
     pub align_unit: u32,
     /// Upper bound on the reference window the codec's syntax allows.
     pub max_reference_window: usize,
+    /// How many frames back the codec's counters can refer, for the anchor
+    /// of [`EncodeConfig::with_acknowledged_references`].
+    pub max_reference_age: u64,
     /// The most pictures, the current one included, that the DPB of a stream
     /// of the given aligned coded extent may hold, from the codec's level
     /// limits. `None` when the codec's syntax is the only limit.
@@ -1164,6 +1194,9 @@ pub(crate) struct CommonInit {
     /// session was made with. More than `active_reference_count` only with
     /// B-frames, which use a reference on each side.
     pub session_active_references: u32,
+    /// The limits for the references held for acknowledgements, or `None`
+    /// when none are held.
+    pub acknowledgements: Option<Acknowledgements>,
 }
 
 /// The device-capability fields the generic init needs, resolved once by the
@@ -1386,12 +1419,23 @@ pub(crate) fn build_encoder_common(req: CommonInitRequest) -> Result<CommonInit>
     let level_dpb_limit = req
         .max_dpb_pictures
         .map_or(usize::MAX, |limit| limit(aligned_width, aligned_height));
+    if config.acknowledged_references && config.b_frames > 0 {
+        return Err(PixelForgeError::InvalidInput(
+            "acknowledged references do not work with B-frames".to_string(),
+        ));
+    }
+    // The candidate and the anchor are held on top of the window.
+    let acknowledged_slots = if config.acknowledged_references {
+        ACKNOWLEDGED_SLOTS
+    } else {
+        0
+    };
     let window_limit = req
         .max_reference_window
         .min(max_dpb_slots_supported - 1)
         .min(level_dpb_limit.saturating_sub(1))
         .min(MAX_DPB_SLOTS - 1)
-        .saturating_sub(b_reference_count)
+        .saturating_sub(b_reference_count + acknowledged_slots)
         .max(1);
     let mut reference_window = (config.max_reference_frames as usize).clamp(1, window_limit);
     // A B-frame predicts from a reference on each side, so both have to stay.
@@ -1434,7 +1478,18 @@ pub(crate) fn build_encoder_common(req: CommonInitRequest) -> Result<CommonInit>
     // The window, the B-frame references, and a slot for the reconstructed
     // frame. A B-frame that is not a reference takes that slot too and
     // leaves it free again.
-    let dpb_slot_count = reference_window + b_reference_count + 1;
+    let dpb_slot_count = reference_window + b_reference_count + acknowledged_slots + 1;
+    if acknowledged_slots > 0
+        && dpb_slot_count
+            > max_dpb_slots_supported
+                .min(MAX_DPB_SLOTS)
+                .min(level_dpb_limit)
+    {
+        return Err(PixelForgeError::NoSuitableDevice(format!(
+            "acknowledged references need {dpb_slot_count} DPB slots, and the device allows \
+             {max_dpb_slots_supported}"
+        )));
+    }
     tracing::debug!(
         "Reference window {reference_window}, {max_active_reference_pictures} used per frame \
          (device: {max_dpb_slots_supported} DPB slots, {max_active_supported} active, \
@@ -1574,6 +1629,12 @@ pub(crate) fn build_encoder_common(req: CommonInitRequest) -> Result<CommonInit>
         reference_window: reference_window as u32,
         active_reference_count: max_active_reference_pictures as u32,
         session_active_references: session_active_references as u32,
+        acknowledgements: config.acknowledged_references.then(|| {
+            Acknowledgements::new(
+                config.frame_rate.numerator as f64 / config.frame_rate.denominator.max(1) as f64,
+                req.max_reference_age,
+            )
+        }),
     })
 }
 
