@@ -5,7 +5,7 @@ use super::{H264, level};
 use crate::encoder::codec::EncoderCommon;
 use crate::encoder::references::ACKNOWLEDGED_SLOTS;
 use crate::encoder::resources::get_encoded_session_params;
-use crate::encoder::{BitDepth, ChromaFormat, ColorDescription};
+use crate::encoder::{BitDepth, ChromaFormat, ColorDescription, EncodeConfig};
 use crate::error::{PixelForgeError, Result};
 use ash::vk;
 use ash::vk::TaggedStructure;
@@ -22,7 +22,12 @@ impl H264 {
         common: &EncoderCommon,
         desc: &ColorDescription,
     ) -> Result<vk::VideoSessionParametersKHR> {
-        let config = &common.config;
+        // The headers keep the frame rate the session was made with, also
+        // after `Encoder::set_frame_rate`.
+        let config = &EncodeConfig {
+            frame_rate: common.header_frame_rate,
+            ..common.config.clone()
+        };
         let width = config.dimensions.width;
         let height = config.dimensions.height;
 

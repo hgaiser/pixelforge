@@ -308,7 +308,8 @@ fn rgb_query_matches_encoder_creation() -> Result<(), Box<dyn std::error::Error>
 }
 
 /// A colour change keeps the conversion in step with the label, the next
-/// packet is a key frame, and timestamps carry on.
+/// packet is a key frame, and timestamps carry on, as does a frame rate set
+/// before it, also when the encoder is made again.
 #[test]
 #[ignore = "requires a Vulkan Video device"]
 fn color_change_follows_into_the_conversion() -> Result<(), Box<dyn std::error::Error>> {
@@ -322,12 +323,19 @@ fn color_change_follows_into_the_conversion() -> Result<(), Box<dyn std::error::
     let mut keys = Vec::new();
     for n in 0..FRAMES {
         if n == FRAMES / 2 {
+            encoder.set_frame_rate(15, 1, 67)?;
             encoder.reconfigure(
                 rgb(RgbFormat::BGRA),
                 StreamColor::Sdr {
                     range: ColorRange::Full,
                 },
             )?;
+            let rate = encoder.frame_rate();
+            assert_eq!(
+                (rate.numerator, rate.denominator),
+                (15, 1),
+                "the frame rate was not kept"
+            );
         }
         let src = source(&context, n)?;
         let image = source_image(&context, &src)?;
@@ -402,5 +410,25 @@ fn a_format_change_switches_the_shader_in_place() -> Result<(), Box<dyn std::err
             "frame {i}: {p:.2} dB against the unchanged source"
         );
     }
+    Ok(())
+}
+
+/// A source change that makes the encoder again keeps the frame rate set
+/// before it.
+#[test]
+#[ignore = "requires a Vulkan Video device"]
+fn a_new_encoder_keeps_the_frame_rate() -> Result<(), Box<dyn std::error::Error>> {
+    let context = context(Codec::H264)?;
+    let mut encoder = Encoder::new(context.clone(), encode_config(Codec::H264))?;
+    assert_eq!(encoder.conversion(), Conversion::None);
+    encoder.set_frame_rate(15, 1, 67)?;
+    encoder.reconfigure(rgb(RgbFormat::BGRA), StreamColor::default())?;
+    assert_ne!(
+        encoder.conversion(),
+        Conversion::None,
+        "the encoder was not made again"
+    );
+    let rate = encoder.frame_rate();
+    assert_eq!((rate.numerator, rate.denominator), (15, 1));
     Ok(())
 }

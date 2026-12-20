@@ -4,7 +4,7 @@ use super::H265;
 
 use crate::encoder::codec::EncoderCommon;
 use crate::encoder::resources::get_encoded_session_params;
-use crate::encoder::{BitDepth, ChromaFormat, ColorDescription};
+use crate::encoder::{BitDepth, ChromaFormat, ColorDescription, EncodeConfig};
 use crate::error::{PixelForgeError, Result};
 use ash::vk;
 use ash::vk::TaggedStructure;
@@ -17,7 +17,12 @@ impl H265 {
         common: &EncoderCommon,
         desc: &ColorDescription,
     ) -> Result<vk::VideoSessionParametersKHR> {
-        let config = &common.config;
+        // The headers keep the frame rate the session was made with, also
+        // after `Encoder::set_frame_rate`.
+        let config = &EncodeConfig {
+            frame_rate: common.header_frame_rate,
+            ..common.config.clone()
+        };
 
         let ctb_log2_size_y: u8 = 5;
         // 16x16. An 8x8 minimum makes streams 3% to 18% smaller, but on NVIDIA

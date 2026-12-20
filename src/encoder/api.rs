@@ -8,7 +8,7 @@ use super::frame::{Frame, FrameSource, InputSlot};
 use super::input::{FrameInput, FrameSync, SourceOwnership};
 use super::source::{Conversion, Source, plan};
 use super::source_image::SourceImage;
-use super::{Codec, EncodeConfig, EncodeFuture, RateControl, StreamColor};
+use super::{Codec, EncodeConfig, EncodeFuture, FrameRate, RateControl, StreamColor};
 use crate::converter::ColorConverter;
 use crate::error::{PixelForgeError, Result};
 use crate::sync::TimelinePoint;
@@ -40,6 +40,7 @@ pub(crate) trait EncoderApi: Send {
     fn acknowledge_reference(&mut self, display_order: u64);
     fn set_color(&mut self, color: StreamColor) -> Result<()>;
     fn set_rate_control(&mut self, rate_control: RateControl);
+    fn set_frame_rate(&mut self, frame_rate: FrameRate, virtual_buffer_size_ms: u32);
 }
 
 impl<C: VideoCodec> EncoderApi for CodecEncoder<C> {
@@ -72,6 +73,9 @@ impl<C: VideoCodec> EncoderApi for CodecEncoder<C> {
     }
     fn set_rate_control(&mut self, rate_control: RateControl) {
         CodecEncoder::set_rate_control(self, rate_control)
+    }
+    fn set_frame_rate(&mut self, frame_rate: FrameRate, virtual_buffer_size_ms: u32) {
+        CodecEncoder::set_frame_rate(self, frame_rate, virtual_buffer_size_ms)
     }
 }
 
@@ -192,6 +196,43 @@ impl Encoder {
         rate_control.check_change_from(self.config.rate_control)?;
         self.inner.set_rate_control(rate_control);
         Ok(())
+    }
+
+    /// Budget each frame from the next one on for `numerator / denominator`
+    /// frames a second, with a leaky bucket of `virtual_buffer_size_ms`.
+    ///
+    /// The bitrate controller gives each frame the bitrate divided by the
+    /// frame rate. A source that delivers fewer frames than the encoder was
+    /// made for (30 fps content in a 60 fps stream) so uses only part of the
+    /// bitrate; telling the encoder the rate it gets brings the stream back
+    /// to its bitrate. Like [`Self::set_rate_control`], the change needs no
+    /// key frame. The stream header keeps the frame rate it was made with.
+    /// The change lasts across [`Self::reconfigure`]. An initial buffer
+    /// fullness above the new buffer size is lowered to it.
+    pub fn set_frame_rate(
+        &mut self,
+        numerator: u32,
+        denominator: u32,
+        virtual_buffer_size_ms: u32,
+    ) -> Result<()> {
+        if numerator == 0 || denominator == 0 || virtual_buffer_size_ms == 0 {
+            return Err(crate::error::PixelForgeError::InvalidInput(format!(
+                "a frame rate of {numerator}/{denominator} with a buffer of {virtual_buffer_size_ms} ms"
+            )));
+        }
+        self.inner.set_frame_rate(
+            FrameRate {
+                numerator,
+                denominator,
+            },
+            virtual_buffer_size_ms,
+        );
+        Ok(())
+    }
+
+    /// The frame rate the encoder budgets each frame for now.
+    pub fn frame_rate(&self) -> FrameRate {
+        self.inner.common().config.frame_rate
     }
 
     /// The encoder's input image for the next frame, to write it in place.
@@ -603,6 +644,10 @@ impl Encoder {
         // Made with the rate control the encoder was made with, it goes on
         // with the one set since, which was checked against that.
         next.inner.set_rate_control(self.rate_control());
+        // And with the frame rate and leaky bucket set since.
+        let current = &self.inner.common().config;
+        next.inner
+            .set_frame_rate(current.frame_rate, current.virtual_buffer_size_ms);
         next.pts_offset = self.pts_offset + encoded;
         next.id = self.id;
         // A slot taken before is not a slot of the new encoder.

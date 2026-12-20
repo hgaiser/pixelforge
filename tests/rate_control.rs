@@ -1,9 +1,11 @@
 //! Changing the bitrate of a running encoder.
 //!
-//! Each codec encodes three phases of [`PHASE`] frames with constant bitrate:
+//! Each codec encodes four phases of [`PHASE`] frames with constant bitrate:
 //! [`HIGH`], [`LOW`], then [`HIGH`] again, changed with
-//! [`Encoder::set_rate_control`]. The low phase has to come out much smaller
-//! than the high phases on either side, with no key frame after the first
+//! [`Encoder::set_rate_control`], and last [`LOW`] budgeted for half the
+//! frame rate with [`Encoder::set_frame_rate`]. The low phase has to come out
+//! much smaller than the high phases on either side, the last phase has to
+//! give each frame about twice the low phase's, with no key frame after the first
 //! (the change needs no IDR), and ffmpeg has to decode the stream with
 //! `-err_detect explode`. Each codec runs without B-frames and with the
 //! B-frames the device has.
@@ -30,10 +32,10 @@ use std::process::Command;
 const WIDTH: u32 = 320;
 const HEIGHT: u32 = 240;
 /// Frames per phase.
-const PHASE: u64 = 40;
+const PHASE: u64 = 100;
 /// Frames at the start of a phase not counted, while the rate control
 /// settles on the new bitrate.
-const SETTLE: u64 = 10;
+const SETTLE: u64 = 40;
 /// More than the test frames need: the high phases come out below it, at
 /// what the content takes.
 const HIGH: u32 = 1_000_000;
@@ -44,6 +46,11 @@ const FRAME_RATE: u32 = 30;
 const MAX_LOW_SHARE: f64 = 0.5;
 /// And at most this many times what [`LOW`] allows per frame.
 const MAX_LOW_OVERSHOOT: f64 = 1.5;
+/// At half the frame rate, a frame of [`LOW`] has to have at least this many
+/// times the bytes it had at the full rate. Without the change a frame keeps
+/// its size (0.8 to 1.15 times on RADV); with it, a stream without B-frames
+/// gets 1.6 to 1.9 times, one with B-frames about 1.3 times.
+const MIN_HALF_RATE_GROWTH: f64 = 1.25;
 
 #[test]
 #[ignore = "requires a Vulkan Video device and ffmpeg"]
@@ -80,8 +87,8 @@ fn rate_control_changes() -> Result<(), Box<dyn std::error::Error>> {
             };
             match run(&context, &dir, codec, references, &yuv) {
                 Ok(sizes) => println!(
-                    "{name}: PASS, bytes per frame {:.0} -> {:.0} -> {:.0}",
-                    sizes[0], sizes[1], sizes[2]
+                    "{name}: PASS, bytes per frame {:.0} -> {:.0} -> {:.0} -> {:.0} at half the frame rate",
+                    sizes[0], sizes[1], sizes[2], sizes[3]
                 ),
                 Err(e) => {
                     println!("{name}: FAIL: {e}");
@@ -96,14 +103,14 @@ fn rate_control_changes() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Encode the three phases, and return the bytes per frame of each.
+/// Encode the four phases, and return the bytes per frame of each.
 fn run(
     context: &pixelforge::VideoContext,
     dir: &std::path::Path,
     codec: Codec,
     b_frames: Option<BFrameReferences>,
     yuv: &[u8],
-) -> Result<[f64; 3], Box<dyn std::error::Error>> {
+) -> Result<[f64; 4], Box<dyn std::error::Error>> {
     let config = match codec {
         Codec::H264 => EncodeConfig::h264(WIDTH, HEIGHT),
         Codec::H265 => EncodeConfig::h265(WIDTH, HEIGHT),
@@ -142,7 +149,7 @@ fn run(
 
     let frame_size = (WIDTH * HEIGHT * 3 / 2) as usize;
     let source_frames = (yuv.len() / frame_size) as u64;
-    let mut bytes = [0usize; 3];
+    let mut bytes = [0usize; 4];
     let mut later_key_frames = 0;
     let mut pending: VecDeque<pixelforge::EncodeFuture> = VecDeque::new();
     let mut drain = |pending: &mut VecDeque<pixelforge::EncodeFuture>,
@@ -159,10 +166,17 @@ fn run(
         Ok(())
     };
 
-    for i in 0..3 * PHASE {
+    if encoder.set_frame_rate(0, 1, 1000).is_ok() {
+        return Err("a frame rate of 0 was accepted".into());
+    }
+    for i in 0..4 * PHASE {
         match i {
             i if i == PHASE => encoder.set_rate_control(RateControl::Cbr { bitrate: LOW })?,
             i if i == 2 * PHASE => encoder.set_rate_control(RateControl::Cbr { bitrate: HIGH })?,
+            i if i == 3 * PHASE => {
+                encoder.set_rate_control(RateControl::Cbr { bitrate: LOW })?;
+                encoder.set_frame_rate(FRAME_RATE / 2, 1, 1000)?;
+            }
             _ => {}
         }
         // Play the source forward and back, so the motion never jumps.
@@ -187,7 +201,7 @@ fn run(
     drop(drain);
     drop(output);
 
-    if encoder.rate_control() != (RateControl::Cbr { bitrate: HIGH }) {
+    if encoder.rate_control() != (RateControl::Cbr { bitrate: LOW }) {
         return Err(format!("rate control reads {:?}", encoder.rate_control()).into());
     }
     if later_key_frames > 0 {
@@ -209,6 +223,13 @@ fn run(
             "the low phase has {:.0} bytes per frame, more than {MAX_LOW_OVERSHOOT} times \
              the {low_budget:.0} its bitrate allows",
             sizes[1]
+        )
+        .into());
+    }
+    if sizes[3] < MIN_HALF_RATE_GROWTH * sizes[1] {
+        return Err(format!(
+            "at half the frame rate a frame has {:.0} bytes, against {:.0} at the full rate",
+            sizes[3], sizes[1]
         )
         .into());
     }

@@ -16,6 +16,7 @@ use ash::vk;
 use ash::vk::TaggedStructure;
 
 use crate::converter::RgbFormat;
+use crate::encoder::FrameRate;
 use crate::encoder::bframes::check_support as check_b_frame_support;
 use crate::encoder::gop::{GopFrameType, GopPlanner, GopPosition};
 use crate::encoder::input::{FrameInput, FrameSync, SourceOwnership};
@@ -52,6 +53,10 @@ pub(crate) const MAX_DPB_SLOTS: usize = 16;
 pub(crate) struct EncoderCommon {
     pub context: VideoContext,
     pub config: EncodeConfig,
+    /// The frame rate the session was made with, which the stream headers
+    /// and the level go by. `config.frame_rate` is what the bitrate
+    /// controller budgets for, which `Encoder::set_frame_rate` changes.
+    pub header_frame_rate: FrameRate,
 
     pub video_queue_fn: ash::khr::video_queue::Device,
     pub video_encode_fn: ash::khr::video_encode_queue::Device,
@@ -468,8 +473,8 @@ impl EncoderCommon {
         vk::VideoEncodeRateControlLayerInfoKHR::default()
             .average_bitrate(u64::from(state.average_bitrate))
             .max_bitrate(u64::from(state.max_bitrate))
-            .frame_rate_numerator(self.config.frame_rate.numerator)
-            .frame_rate_denominator(self.config.frame_rate.denominator)
+            .frame_rate_numerator(state.frame_rate.numerator)
+            .frame_rate_denominator(state.frame_rate.denominator)
     }
 
     /// The rate control info for `state`, with its `layers`.
@@ -483,8 +488,14 @@ impl EncoderCommon {
             return info;
         }
         info.layers(layers)
-            .virtual_buffer_size_in_ms(self.config.virtual_buffer_size_ms)
-            .initial_virtual_buffer_size_in_ms(self.config.initial_virtual_buffer_size_ms)
+            .virtual_buffer_size_in_ms(state.virtual_buffer_size_ms)
+            // Vulkan wants it at most the buffer, which `Encoder::set_frame_rate`
+            // can make smaller.
+            .initial_virtual_buffer_size_in_ms(
+                self.config
+                    .initial_virtual_buffer_size_ms
+                    .min(state.virtual_buffer_size_ms),
+            )
     }
 
     /// The `ash` device handle.
@@ -638,29 +649,36 @@ pub(crate) struct RateControlPlan {
     /// QP/q-index: the configured quantizer for CQP, otherwise the
     /// codec's default starting point for the bitrate controller.
     pub qp: u32,
+    /// The frame rate the controller budgets each frame for.
+    pub frame_rate: FrameRate,
+    /// The size of the controller's leaky bucket.
+    pub virtual_buffer_size_ms: u32,
 }
 
 impl RateControlPlan {
     pub fn new(config: &EncodeConfig, controller_default_qp: u32) -> Self {
-        match config.rate_control {
-            RateControl::Cqp { qp } => Self {
-                mode: vk::VideoEncodeRateControlModeFlagsKHR::DISABLED,
-                average_bitrate: 0,
-                max_bitrate: 0,
-                qp,
-            },
-            RateControl::Cbr { bitrate } => Self {
-                mode: vk::VideoEncodeRateControlModeFlagsKHR::CBR,
-                average_bitrate: bitrate,
-                max_bitrate: bitrate,
-                qp: controller_default_qp,
-            },
-            RateControl::Vbr { target, max } => Self {
-                mode: vk::VideoEncodeRateControlModeFlagsKHR::VBR,
-                average_bitrate: target,
-                max_bitrate: max,
-                qp: controller_default_qp,
-            },
+        let (mode, average_bitrate, max_bitrate, qp) = match config.rate_control {
+            RateControl::Cqp { qp } => (vk::VideoEncodeRateControlModeFlagsKHR::DISABLED, 0, 0, qp),
+            RateControl::Cbr { bitrate } => (
+                vk::VideoEncodeRateControlModeFlagsKHR::CBR,
+                bitrate,
+                bitrate,
+                controller_default_qp,
+            ),
+            RateControl::Vbr { target, max } => (
+                vk::VideoEncodeRateControlModeFlagsKHR::VBR,
+                target,
+                max,
+                controller_default_qp,
+            ),
+        };
+        Self {
+            mode,
+            average_bitrate,
+            max_bitrate,
+            qp,
+            frame_rate: config.frame_rate,
+            virtual_buffer_size_ms: config.virtual_buffer_size_ms,
         }
     }
 
@@ -692,6 +710,8 @@ impl RateControlPlan {
             mode: self.mode,
             average_bitrate: self.average_bitrate,
             max_bitrate: self.max_bitrate,
+            frame_rate: self.frame_rate,
+            virtual_buffer_size_ms: self.virtual_buffer_size_ms,
         }
     }
 }
@@ -704,6 +724,8 @@ pub(crate) struct RateControlState {
     pub mode: vk::VideoEncodeRateControlModeFlagsKHR,
     pub average_bitrate: u32,
     pub max_bitrate: u32,
+    pub frame_rate: FrameRate,
+    pub virtual_buffer_size_ms: u32,
 }
 
 /// What a constant quantizer is raised by for the B-frame `plan`.
@@ -1099,6 +1121,13 @@ impl<C: VideoCodec> CodecEncoder<C> {
     /// checked. The frames that wait for their group are among them.
     pub fn set_rate_control(&mut self, rate_control: RateControl) {
         self.common.config.rate_control = rate_control;
+    }
+
+    /// Budget the frames from now on for `frame_rate`, with a leaky bucket of
+    /// `virtual_buffer_size_ms`, which the caller checked.
+    pub fn set_frame_rate(&mut self, frame_rate: FrameRate, virtual_buffer_size_ms: u32) {
+        self.common.config.frame_rate = frame_rate;
+        self.common.config.virtual_buffer_size_ms = virtual_buffer_size_ms;
     }
 }
 
@@ -1589,6 +1618,7 @@ pub(crate) fn build_encoder_common(req: CommonInitRequest) -> Result<CommonInit>
     let common = EncoderCommon {
         context: context.clone(),
         config: config.clone(),
+        header_frame_rate: config.frame_rate,
         video_queue_fn,
         video_encode_fn,
         session,
