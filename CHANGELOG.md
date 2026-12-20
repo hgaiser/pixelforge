@@ -5,23 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.16.0] - 20-12-2026
 
 ### Added
 
-- Add scaling of RGB sources: with `RgbSource::with_size`, frames of another size than the encoder's are scaled by the colour converter, which keeps their aspect ratio and fills the rest with black. A smaller picture averages the source pixels each output pixel covers. The encoder's own RGB conversion cannot scale, so such a source takes the shader; a source of another size switches the converter in place. `pixelforge::converter::fit` gives where the picture goes in the output, for example to map pointer positions.
-- Add HLG output: `StreamColor::Hlg`, `ColorSpec::Bt2020Hlg` and `ColorDescription::bt2020_hlg`. The colour converter turns SDR, linear and PQ sources into HLG for a 1000 nit display. PyroWave encodes HLG with `PyroWaveColor::HLG` (new field `hlg_transfer`; the frame header has no HLG bit).
-- Add acknowledged references (Moonlight's "LTR frames"): with `EncodeConfig::with_acknowledged_references`, packets with `EncodedPacket::asks_acknowledgement` ask the client to acknowledge them, and `Encoder::acknowledge_reference` keeps the newest acknowledged frame outside the reference window. `Encoder::invalidate_reference_frames` then recovers from it when a loss covers the whole window, instead of sending an IDR. It takes two more DPB slots, does not work with B-frames, and gives H.264's `frame_num` and H.265's POC 16 bits.
-- Add `Encoder::set_frame_rate` and `Encoder::frame_rate`: change the frame rate the bitrate controller budgets each frame for, and its leaky bucket, without a key frame, for a source that delivers fewer frames than the encoder was made for. The stream headers keep the frame rate the encoder was made with, and the change lasts across `Encoder::reconfigure`.
+- Add HLG output with `StreamColor::Hlg` and `ColorSpec::Bt2020Hlg`: the colour converter turns SDR, linear and PQ sources into HLG for a 1000 nit display. PyroWave encodes it with `PyroWaveColor::HLG`.
+- Add acknowledged references (Moonlight's "LTR frames") with `EncodeConfig::with_acknowledged_references` and `Encoder::acknowledge_reference`: after a loss that covers the whole reference window, the encoder recovers from the newest acknowledged frame instead of sending an IDR. It takes two more DPB slots and does not work with B-frames.
+- Add `Encoder::set_frame_rate`, to budget the bitrate for the frame rate a source actually delivers, without a key frame. The stream headers keep the frame rate the encoder was made with.
+- Add scaling of RGB sources of another size with `RgbSource::with_size`: the colour converter keeps the aspect ratio and fills the rest with black. `pixelforge::converter::fit` gives where the picture goes.
 
 ### Changed
 
-- New public fields and variants, so struct literals and exhaustive `match`es need changes: `EncodeConfig::acknowledged_references`, `EncodedPacket::asks_acknowledgement`, `RgbSource::size`, `PyroWaveColor::hlg_transfer`, `StreamColor::Hlg` and `ColorSpec::Bt2020Hlg`. Build `EncodeConfig` and `RgbSource` with their constructors rather than struct literals.
+- New public fields and variants: `EncodeConfig::acknowledged_references`, `EncodedPacket::asks_acknowledgement`, `RgbSource::size`, `PyroWaveColor::hlg_transfer`, `StreamColor::Hlg` and `ColorSpec::Bt2020Hlg`. Build `EncodeConfig` and `RgbSource` with their constructors rather than struct literals.
 - `ColorDescription::is_hdr` is true for HLG as well as PQ.
 
 ### Fixed
 
-- Fix H.264 streams that NVIDIA's driver broke after a loss of many references: it writes at most 8 memory management control operations, the one that ends the list included, and with more it leaves that one out, so decoders read the rest of the slice header from the wrong bit. A slice header now gets at most 7 besides that one; the rest go into the next reference frames.
+- Fix H.264 streams that NVIDIA's driver broke after a loss of many references: a slice header now gets at most 7 memory management control operations besides the one that ends the list, and the rest go into the next reference frames.
+- Fix AV1 decoding on devices where the DPB and the output images are distinct.
+- Write the frame rate into the H.264 and H.265 VUI and the H.265 VPS timing info, @KamilPostrozny (#71)
+- Fix the drop order of the encoder's converter, and wait for the device to be idle before it is destroyed, @repparw (#48)
 
 ## [0.15.0] - 03-12-2026
 
