@@ -43,6 +43,9 @@ pub enum ColorSpec {
     /// HDR10: wide gamut, PQ encoded. What a
     /// `VK_COLOR_SPACE_HDR10_ST2084_EXT` swapchain gives you.
     Bt2020Pq = 3,
+    /// HLG: wide gamut, with the hybrid log-gamma curve (ARIB STD-B67) for a
+    /// 1000 nit display. Only a target: nothing renders to it.
+    Bt2020Hlg = 4,
 }
 
 impl ColorSpec {
@@ -60,7 +63,7 @@ impl ColorSpec {
         match self {
             Self::Srgb | Self::Bt2020Linear => Some(203.0),
             Self::Bt709Linear => Some(80.0),
-            Self::Bt2020Pq => None,
+            Self::Bt2020Pq | Self::Bt2020Hlg => None,
         }
     }
 
@@ -69,7 +72,7 @@ impl ColorSpec {
     /// False for the two linear spaces: a video file has no way to record that
     /// it holds linear light, so a player would get it wrong.
     pub fn is_encodable(&self) -> bool {
-        matches!(self, Self::Srgb | Self::Bt2020Pq)
+        matches!(self, Self::Srgb | Self::Bt2020Pq | Self::Bt2020Hlg)
     }
 
     /// What to tell a player about video in this space.
@@ -83,6 +86,7 @@ impl ColorSpec {
             // same, so labelling it anything else would be surprising.
             Self::Srgb => Some(ColorDescription::bt709()),
             Self::Bt2020Pq => Some(ColorDescription::bt2020_pq()),
+            Self::Bt2020Hlg => Some(ColorDescription::bt2020_hlg()),
             Self::Bt709Linear | Self::Bt2020Linear => None,
         }
     }
@@ -284,8 +288,9 @@ impl ColorConverterConfig {
     /// implemented, and is rejected rather than silently passed through.
     pub(crate) fn conversion_supported(&self) -> bool {
         match self.target {
-            // Anything can be converted to HDR.
-            ColorSpec::Bt2020Pq => true,
+            // Anything rendered can be converted to HDR; HLG only stays HLG.
+            ColorSpec::Bt2020Pq => self.source != ColorSpec::Bt2020Hlg,
+            ColorSpec::Bt2020Hlg => true,
             // Converting to SDR would need tone mapping or a gamma curve.
             ColorSpec::Srgb => matches!(self.source, ColorSpec::Srgb),
             // Cannot be encoded at all, see `ColorSpec::is_encodable`.

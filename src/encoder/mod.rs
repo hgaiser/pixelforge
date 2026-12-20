@@ -332,6 +332,11 @@ pub enum StreamColor {
         /// The luma and chroma range.
         range: ColorRange,
     },
+    /// HLG: BT.2020 primaries and matrix, with the HLG transfer.
+    Hlg {
+        /// The luma and chroma range.
+        range: ColorRange,
+    },
     /// Any other H.273 description, for a YUV source whose pixels already
     /// are in it. No conversion from RGB produces one, so [`Encoder::new`]
     /// refuses it for [`Source::Rgb`].
@@ -353,6 +358,7 @@ impl StreamColor {
         match *self {
             Self::Sdr { range } => ColorDescription::bt709().with_full_range(range.is_full()),
             Self::Hdr10 { range } => ColorDescription::bt2020_pq().with_full_range(range.is_full()),
+            Self::Hlg { range } => ColorDescription::bt2020_hlg().with_full_range(range.is_full()),
             Self::Other(desc) => desc,
         }
     }
@@ -381,6 +387,7 @@ impl ColorDescription {
     const PRIMARIES_BT2020: u8 = 9;
     const TRANSFER_BT709: u8 = 1;
     const TRANSFER_ST2084_PQ: u8 = 16;
+    const TRANSFER_ARIB_STD_B67: u8 = 18;
     const MATRIX_BT709: u8 = 1;
     const MATRIX_BT2020_NCL: u8 = 9;
 
@@ -404,6 +411,14 @@ impl ColorDescription {
         }
     }
 
+    /// BT.2020 with the HLG transfer function (ARIB STD-B67).
+    pub fn bt2020_hlg() -> Self {
+        Self {
+            transfer_characteristics: Self::TRANSFER_ARIB_STD_B67,
+            ..Self::bt2020_pq()
+        }
+    }
+
     /// Set full range (0-255) rather than limited/TV range (16-235).
     pub fn with_full_range(mut self, full_range: bool) -> Self {
         self.full_range = full_range;
@@ -412,10 +427,13 @@ impl ColorDescription {
 
     /// Whether this description makes the stream HDR.
     ///
-    /// The PQ (ST 2084) transfer function is what decides it; primaries and
+    /// The transfer function (PQ or HLG) is what decides it; primaries and
     /// luma range do not.
     pub fn is_hdr(&self) -> bool {
-        self.transfer_characteristics == Self::TRANSFER_ST2084_PQ
+        matches!(
+            self.transfer_characteristics,
+            Self::TRANSFER_ST2084_PQ | Self::TRANSFER_ARIB_STD_B67
+        )
     }
 }
 

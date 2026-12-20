@@ -252,10 +252,11 @@ The shader's colour spaces are [`ColorSpec`]s:
 | `Bt709Linear` | scRGB, from an `EXTENDED_SRGB_LINEAR_EXT` swapchain | no |
 | `Bt2020Linear` | Linear light, wide gamut | no |
 | `Bt2020Pq` | HDR10, from an `HDR10_ST2084_EXT` swapchain | yes |
+| `Bt2020Hlg` | HLG, for a 1000 nit display | yes, only a target |
 
 The linear spaces cannot be a target, because a video file has no way to
-record that it holds linear light. Any source can be converted to
-`Bt2020Pq`. Only `Srgb` can be converted to `Srgb`; the others would need
+record that it holds linear light. Any other source can be converted to
+`Bt2020Pq` and `Bt2020Hlg`. Only `Srgb` can be converted to `Srgb`; the others would need
 tone mapping or a gamma curve applied, which the shader does not do.
 [`Encoder::new`] rejects the combinations nothing can do.
 

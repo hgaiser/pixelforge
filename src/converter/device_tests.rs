@@ -91,6 +91,46 @@ fn linear_to_pq(l: f32) -> f32 {
     (((C1 + C2 * lm1) / (1.0 + C3 * lm1)).powf(M2)) as f32
 }
 
+fn pq_to_linear(n: f32) -> f32 {
+    const M1: f64 = 0.1593017578125;
+    const M2: f64 = 78.84375;
+    const C1: f64 = 0.8359375;
+    const C2: f64 = 18.8515625;
+    const C3: f64 = 18.6875;
+    let p = (n.max(0.0) as f64).powf(1.0 / M2);
+    (((p - C1).max(0.0) / (C2 - C3 * p)).powf(1.0 / M1)) as f32
+}
+
+/// BT.2100 HLG for a 1000 nit display: display light in nits to the signal,
+/// through the inverse OOTF (system gamma 1.2) and the OETF.
+fn nits_to_hlg(nits: [f32; 3]) -> [f32; 3] {
+    let fd = nits.map(|n| (n as f64 / 1000.0).clamp(0.0, 1.0));
+    let yd = 0.2627 * fd[0] + 0.6780 * fd[1] + 0.0593 * fd[2];
+    let scale = if yd > 0.0 {
+        yd.powf((1.0 - 1.2) / 1.2)
+    } else {
+        0.0
+    };
+    fd.map(|f| {
+        let e = (f * scale).clamp(0.0, 1.0);
+        let signal = if e <= 1.0 / 12.0 {
+            (3.0 * e).sqrt()
+        } else {
+            0.17883277 * (12.0 * e - 0.28466892).ln() + 0.55991073
+        };
+        signal as f32
+    })
+}
+
+#[test]
+fn the_hlg_model_meets_bt2408() {
+    // HDR reference white sits at 75% of the signal, the display peak at 100%.
+    let white = nits_to_hlg([203.0; 3]);
+    assert!((white[0] - 0.75).abs() < 0.005, "{white:?}");
+    assert!((nits_to_hlg([1000.0; 3])[0] - 1.0).abs() < 1e-4);
+    assert_eq!(nits_to_hlg([0.0; 3]), [0.0; 3]);
+}
+
 /// The signal the shader should arrive at for this source and target, then its
 /// luma, then its code value. Mirrors `read_rgb` and `rgb_to_yuv`.
 fn expected_code(
@@ -123,7 +163,22 @@ fn expected_code(
             linear_to_pq(v[2] * (nits / 10000.0)),
         ];
     }
-    let y = if target == ColorSpec::Bt2020Pq {
+    if target == ColorSpec::Bt2020Hlg {
+        let nits = if source == ColorSpec::Bt2020Pq {
+            v.map(|n| pq_to_linear(n) * 10000.0)
+        } else {
+            if matches!(source, ColorSpec::Srgb) {
+                v = v.map(srgb_to_linear);
+            }
+            if !matches!(source, ColorSpec::Bt2020Linear) {
+                v = bt709_to_bt2020(v);
+            }
+            let white = source.reference_white_nits().unwrap();
+            v.map(|l| l * white)
+        };
+        v = nits_to_hlg(nits);
+    }
+    let y = if matches!(target, ColorSpec::Bt2020Pq | ColorSpec::Bt2020Hlg) {
         0.2627f32 * v[0] + 0.6780f32 * v[1] + 0.0593f32 * v[2]
     } else {
         0.2126f32 * v[0] + 0.7152f32 * v[1] + 0.0722f32 * v[2]
@@ -331,6 +386,10 @@ fn every_conversion_matches_the_model() -> Result<(), Box<dyn std::error::Error>
         (ColorSpec::Bt709Linear, ColorSpec::Bt2020Pq),
         (ColorSpec::Bt2020Linear, ColorSpec::Bt2020Pq),
         (ColorSpec::Bt2020Pq, ColorSpec::Bt2020Pq),
+        (ColorSpec::Srgb, ColorSpec::Bt2020Hlg),
+        (ColorSpec::Bt709Linear, ColorSpec::Bt2020Hlg),
+        (ColorSpec::Bt2020Linear, ColorSpec::Bt2020Hlg),
+        (ColorSpec::Bt2020Pq, ColorSpec::Bt2020Hlg),
     ];
 
     for (source, target) in supported {

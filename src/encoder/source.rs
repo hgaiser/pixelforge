@@ -93,6 +93,7 @@ pub(crate) fn target_space(color: &StreamColor) -> Option<(ColorSpec, ColorRange
     match *color {
         StreamColor::Sdr { range } => Some((ColorSpec::Srgb, range)),
         StreamColor::Hdr10 { range } => Some((ColorSpec::Bt2020Pq, range)),
+        StreamColor::Hlg { range } => Some((ColorSpec::Bt2020Hlg, range)),
         StreamColor::Other(_) => None,
     }
 }

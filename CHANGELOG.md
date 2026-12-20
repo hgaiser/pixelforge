@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Add HLG output: `StreamColor::Hlg`, `ColorSpec::Bt2020Hlg` and `ColorDescription::bt2020_hlg`. The colour converter turns SDR, linear and PQ sources into HLG for a 1000 nit display.
+
 ### Fixed
 
 - Fix H.264 streams that NVIDIA's driver broke after a loss of many references: it writes at most 8 memory management control operations, the one that ends the list included, and with more it leaves that one out, so decoders read the rest of the slice header from the wrong bit. A slice header now gets at most 7 besides that one; the rest go into the next reference frames.

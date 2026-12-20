@@ -19,6 +19,7 @@ layout(push_constant) uniform PushConstants {
 #define SPEC_BT709_LINEAR   1u
 #define SPEC_BT2020_LINEAR  2u
 #define SPEC_BT2020_PQ      3u
+#define SPEC_BT2020_HLG     4u
 
 // Source image sampled directly — eliminates the image-to-buffer copy.
 layout(binding = 0) uniform sampler2D inputImage;
@@ -55,6 +56,32 @@ const float PQ_M2 = 78.84375;
 const float PQ_C1 = 0.8359375;
 const float PQ_C2 = 18.8515625;
 const float PQ_C3 = 18.6875;
+
+// Apply the PQ EOTF: PQ signal [0,1] → linear light [0,1], where 1.0 = 10,000 nits.
+vec3 pq_to_linear(vec3 N) {
+    vec3 Nm2 = pow(max(N, vec3(0.0)), vec3(1.0 / PQ_M2));
+    return pow(max(Nm2 - PQ_C1, vec3(0.0)) / (PQ_C2 - PQ_C3 * Nm2), vec3(1.0 / PQ_M1));
+}
+
+// HLG (BT.2100) for a display with a nominal peak of 1000 nits: the system
+// gamma is 1.2 there, and BT.2408 puts HDR reference white (203 nits) at 75%.
+const float HLG_PEAK_NITS = 1000.0;
+const float HLG_GAMMA = 1.2;
+const float HLG_A = 0.17883277;
+const float HLG_B = 0.28466892;
+const float HLG_C = 0.55991073;
+
+// Display light in nits (BT.2020) → HLG signal [0,1]: the inverse OOTF gets
+// back to scene light, then the OETF encodes it. Above the peak it clips.
+vec3 display_nits_to_hlg(vec3 nits) {
+    vec3 fd = clamp(nits / HLG_PEAK_NITS, 0.0, 1.0);
+    float yd = dot(fd, vec3(0.2627, 0.6780, 0.0593));
+    vec3 e = yd > 0.0 ? fd * pow(yd, (1.0 - HLG_GAMMA) / HLG_GAMMA) : vec3(0.0);
+    e = clamp(e, 0.0, 1.0);
+    vec3 lo = sqrt(3.0 * e);
+    vec3 hi = HLG_A * log(max(12.0 * e - HLG_B, 1e-6)) + HLG_C;
+    return mix(lo, hi, step(vec3(1.0 / 12.0), e));
+}
 
 // Apply PQ inverse EOTF: linear light [0,1] → PQ signal [0,1].
 // Input should be normalized to [0,1] where 1.0 = 10,000 nits.
@@ -114,6 +141,23 @@ vec3 read_rgb(ivec2 coord) {
         return linear_to_pq(linear * (params.reference_white_nits / 10000.0));
     }
 
+    if (params.target == SPEC_BT2020_HLG) {
+        // Already HLG: nothing to do.
+        if (params.source == SPEC_BT2020_HLG) return rgba.rgb;
+
+        // Get to display light in nits and BT.2020, then encode HLG.
+        vec3 nits;
+        if (params.source == SPEC_BT2020_PQ) {
+            nits = pq_to_linear(rgba.rgb) * 10000.0;
+        } else {
+            vec3 linear = rgba.rgb;
+            if (params.source == SPEC_SRGB) linear = srgb_to_linear(linear);
+            if (params.source != SPEC_BT2020_LINEAR) linear = bt709_to_bt2020(linear);
+            nits = linear * params.reference_white_nits;
+        }
+        return display_nits_to_hlg(nits);
+    }
+
     // An SDR target: the only source that reaches it is already SDR-encoded in
     // the right gamut, so this is a passthrough. Every other source is
     // rejected on the CPU side before the shader ever runs.
@@ -124,7 +168,7 @@ vec3 read_rgb(ivec2 coord) {
 // Returns Y in [0, 1], U and V in [0, 1] centered at 0.5.
 vec3 rgb_to_yuv(vec3 rgb) {
     float yr, yg, yb, ur, ug, ub, vr, vg, vb;
-    if (params.target == SPEC_BT2020_PQ) {
+    if (params.target == SPEC_BT2020_PQ || params.target == SPEC_BT2020_HLG) {
         // BT.2020 NCL. read_rgb has already put the samples in that gamut.
         yr = BT2020_Y_R; yg = BT2020_Y_G; yb = BT2020_Y_B;
         ur = BT2020_U_R; ug = BT2020_U_G; ub = BT2020_U_B;
