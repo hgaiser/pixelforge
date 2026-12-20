@@ -12,10 +12,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Add scaling of RGB sources: with `RgbSource::with_size`, frames of another size than the encoder's are scaled by the colour converter, which keeps their aspect ratio and fills the rest with black. A smaller picture averages the source pixels each output pixel covers. The encoder's own RGB conversion cannot scale, so such a source takes the shader; a source of another size switches the converter in place. `pixelforge::converter::fit` gives where the picture goes in the output, for example to map pointer positions.
 - Add HLG output: `StreamColor::Hlg`, `ColorSpec::Bt2020Hlg` and `ColorDescription::bt2020_hlg`. The colour converter turns SDR, linear and PQ sources into HLG for a 1000 nit display. PyroWave encodes HLG with `PyroWaveColor::HLG` (new field `hlg_transfer`; the frame header has no HLG bit).
 - Add acknowledged references (Moonlight's "LTR frames"): with `EncodeConfig::with_acknowledged_references`, packets with `EncodedPacket::asks_acknowledgement` ask the client to acknowledge them, and `Encoder::acknowledge_reference` keeps the newest acknowledged frame outside the reference window. `Encoder::invalidate_reference_frames` then recovers from it when a loss covers the whole window, instead of sending an IDR. It takes two more DPB slots, does not work with B-frames, and gives H.264's `frame_num` and H.265's POC 16 bits.
+- Add `Encoder::set_frame_rate` and `Encoder::frame_rate`: change the frame rate the bitrate controller budgets each frame for, and its leaky bucket, without a key frame, for a source that delivers fewer frames than the encoder was made for. The stream headers keep the frame rate the encoder was made with, and the change lasts across `Encoder::reconfigure`.
 
 ### Changed
 
-- `RgbSource` has a new public field, `size`: build it with `RgbSource::new` rather than a struct literal.
+- New public fields and variants, so struct literals and exhaustive `match`es need changes: `EncodeConfig::acknowledged_references`, `EncodedPacket::asks_acknowledgement`, `RgbSource::size`, `PyroWaveColor::hlg_transfer`, `StreamColor::Hlg` and `ColorSpec::Bt2020Hlg`. Build `EncodeConfig` and `RgbSource` with their constructors rather than struct literals.
+- `ColorDescription::is_hdr` is true for HLG as well as PQ.
 
 ### Fixed
 
