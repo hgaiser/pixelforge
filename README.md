@@ -19,13 +19,17 @@ H.265 and AV1, for both encode and decode.
 - **RGB input**: describe the source once and hand the encoder RGB frames.
   It converts them in the encoder itself where `VK_VALVE_video_encode_rgb_conversion`
   allows, and with a compute shader otherwise (BT.709, BT.2020,
-  sRGB→BT.2020+PQ, scRGB-linear→BT.2020+PQ).
+  sRGB→BT.2020+PQ, scRGB-linear→BT.2020+PQ, to HLG). The shader also
+  scales frames of another size, keeping their aspect ratio.
 - **Shared devices**: encode and decode on a Vulkan device your application
   created, from Vulkan 1.1 up, on queues you choose, ordered against your own
   work with timeline semaphores.
-- **HDR support**: 10-bit encoding (P010, YUV444P10), PQ transfer function, BT.2020 color space.
+- **HDR support**: 10-bit encoding (P010, YUV444P10), PQ and HLG transfer functions, BT.2020 color space.
 - **GPU-native API**: Encode directly from Vulkan images (`vk::Image`).
 - **Flexible configuration**: Rate control (CBR, VBR, CQP), quality levels, GOP settings.
+- **Loss recovery**: reference frame invalidation, and acknowledged
+  references that recover from a loss of the whole reference window
+  without a key frame.
 - **B-frames**: for all three codecs, flat or as a pyramid, where the
   device can encode them. Off by default, since they add latency.
 - **Multiple input formats**: BGRx, RGBx, BGRA, RGBA, ABGR2101010 (10-bit packed), RGBA16F (FP16).
