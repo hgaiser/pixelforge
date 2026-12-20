@@ -32,13 +32,15 @@ fn target_space(color: &PyroWaveColor) -> Result<(ColorSpec, ColorRange)> {
     match (
         color.bt2020_primaries,
         color.pq_transfer,
+        color.hlg_transfer,
         color.bt2020_matrix,
     ) {
-        (false, false, false) => Ok((ColorSpec::Srgb, range)),
-        (true, true, true) => Ok((ColorSpec::Bt2020Pq, range)),
+        (false, false, false, false) => Ok((ColorSpec::Srgb, range)),
+        (true, true, false, true) => Ok((ColorSpec::Bt2020Pq, range)),
+        (true, false, true, true) => Ok((ColorSpec::Bt2020Hlg, range)),
         _ => Err(PixelForgeError::InvalidInput(format!(
             "no conversion from RGB produces {color:?}; use the primaries, transfer and \
-             matrix of PyroWaveColor::SDR or PyroWaveColor::HDR10"
+             matrix of PyroWaveColor::SDR, PyroWaveColor::HDR10 or PyroWaveColor::HLG"
         ))),
     }
 }
@@ -49,9 +51,11 @@ pub(crate) fn converter_config(config: &PyroWaveConfig) -> Result<Option<ColorCo
         return Ok(None);
     };
     let (target, range) = target_space(&config.color)?;
-    if target == ColorSpec::Bt2020Pq && config.input_format == PyroWavePlaneFormat::Unorm8 {
+    if matches!(target, ColorSpec::Bt2020Pq | ColorSpec::Bt2020Hlg)
+        && config.input_format == PyroWavePlaneFormat::Unorm8
+    {
         return Err(PixelForgeError::InvalidInput(
-            "HDR10 needs 16-bit planes: set the input format to PyroWavePlaneFormat::Unorm16"
+            "HDR needs 16-bit planes: set the input format to PyroWavePlaneFormat::Unorm16"
                 .to_string(),
         ));
     }
@@ -321,6 +325,13 @@ mod tests {
         let hdr = hdr.with_input_format(PyroWavePlaneFormat::Unorm16);
         let config = converter_config(&hdr).unwrap().unwrap();
         assert_eq!(config.target, ColorSpec::Bt2020Pq);
+        let hlg = rgb(PyroWaveChroma::Yuv420).with_color(PyroWaveColor::HLG);
+        assert!(converter_config(&hlg).is_err());
+        let hlg = hlg.with_input_format(PyroWavePlaneFormat::Unorm16);
+        assert_eq!(
+            converter_config(&hlg).unwrap().unwrap().target,
+            ColorSpec::Bt2020Hlg
+        );
         let mixed = rgb(PyroWaveChroma::Yuv420).with_color(PyroWaveColor {
             bt2020_primaries: true,
             ..PyroWaveColor::SDR

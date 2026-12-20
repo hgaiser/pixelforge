@@ -60,6 +60,12 @@ pub struct PyroWaveColor {
     pub limited_range: bool,
     /// Chroma sited on the left sample rather than in the centre.
     pub chroma_siting_left: bool,
+    /// The HLG (ARIB STD-B67) transfer function, with `pq_transfer` off. The
+    /// frame header has no bit for it, so frames read as sRGB transfer to a
+    /// receiver that goes by the header alone: the receiver must know from
+    /// elsewhere (its stream setup) that the samples are HLG. It decides only
+    /// what an RGB source is converted to.
+    pub hlg_transfer: bool,
 }
 
 impl PyroWaveColor {
@@ -71,6 +77,7 @@ impl PyroWaveColor {
         bt2020_matrix: false,
         limited_range: false,
         chroma_siting_left: false,
+        hlg_transfer: false,
     };
 
     /// BT.2020 primaries and matrix with PQ, full range: HDR10.
@@ -80,6 +87,18 @@ impl PyroWaveColor {
         bt2020_matrix: true,
         limited_range: false,
         chroma_siting_left: false,
+        hlg_transfer: false,
+    };
+
+    /// BT.2020 primaries and matrix with HLG, full range, for a 1000 nit
+    /// display. See [`PyroWaveColor::hlg_transfer`].
+    pub const HLG: Self = Self {
+        bt2020_primaries: true,
+        pq_transfer: false,
+        bt2020_matrix: true,
+        limited_range: false,
+        chroma_siting_left: false,
+        hlg_transfer: true,
     };
 }
 
@@ -167,6 +186,7 @@ impl SequenceHeader {
                 bt2020_matrix: bit(29),
                 limited_range: bit(30),
                 chroma_siting_left: bit(31),
+                hlg_transfer: false,
             },
         }
     }

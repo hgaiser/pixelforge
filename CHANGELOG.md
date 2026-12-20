@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Add HLG output: `StreamColor::Hlg`, `ColorSpec::Bt2020Hlg` and `ColorDescription::bt2020_hlg`. The colour converter turns SDR, linear and PQ sources into HLG for a 1000 nit display.
+- Add HLG output: `StreamColor::Hlg`, `ColorSpec::Bt2020Hlg` and `ColorDescription::bt2020_hlg`. The colour converter turns SDR, linear and PQ sources into HLG for a 1000 nit display. PyroWave encodes HLG with `PyroWaveColor::HLG` (new field `hlg_transfer`; the frame header has no HLG bit).
 
 ### Fixed
 
