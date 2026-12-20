@@ -11,6 +11,12 @@ layout(push_constant) uniform PushConstants {
     uint target;         // what to produce,    as a ColorSpec discriminant
     uint range;          // 0=limited/studio range, 1=full range
     float reference_white_nits; // luminance of source value 1.0; unused when the source is PQ
+    uint input_width;    // the source image's size; the output's when it is not scaled
+    uint input_height;
+    uint rect_x;         // where the picture goes in the output; black around it
+    uint rect_y;
+    uint rect_width;
+    uint rect_height;
 } params;
 
 // ColorSpec discriminants. One set: `source` and `target` are the same type,
@@ -115,7 +121,7 @@ vec3 bt709_to_bt2020(vec3 rgb709) {
     );
 }
 
-// Read normalized RGB from source image via texelFetch.
+// Read normalized RGB from the source image, see fetch_source.
 // Returns values in [0, 1] range representing the final signal level for YUV conversion.
 //
 // The compositor (Smithay) does NOT perform color-managed compositing: it blits
@@ -125,8 +131,47 @@ vec3 bt709_to_bt2020(vec3 rgb709) {
 //   - sRGB surfaces → sRGB gamma-encoded values (even in FP16)
 //
 // which is what `source` describes.
+// The furthest a scaled sample reaches into the source, in source pixels, on
+// each side. A picture made more than this many times smaller skips pixels.
+const float MAX_REACH = 4.0;
+
+// The source at output pixel `coord`.
+//
+// Unscaled, that is the source pixel there. Scaled, it is the picture placed
+// at params.rect_*: a tent filter over the source pixels the output pixel
+// covers (bilinear when the picture grows), and black outside the picture.
+// The filter is done by hand with texelFetch, so it needs no linear filtering
+// support for the source's format and modifier.
+vec4 fetch_source(ivec2 coord) {
+    if (params.input_width == params.width && params.input_height == params.height) {
+        return texelFetch(inputImage, coord, 0);
+    }
+    ivec2 rel = coord - ivec2(params.rect_x, params.rect_y);
+    if (rel.x < 0 || rel.y < 0 || rel.x >= int(params.rect_width) || rel.y >= int(params.rect_height)) {
+        return vec4(0.0, 0.0, 0.0, 1.0);
+    }
+    vec2 src_size = vec2(params.input_width, params.input_height);
+    vec2 scale = src_size / vec2(params.rect_width, params.rect_height);
+    // The output pixel's centre, in source pixel coordinates.
+    vec2 centre = (vec2(rel) + 0.5) * scale - 0.5;
+    vec2 reach = clamp(scale, vec2(1.0), vec2(MAX_REACH));
+    ivec2 lo = max(ivec2(ceil(centre - reach + 1e-4)), ivec2(0));
+    ivec2 hi = min(ivec2(floor(centre + reach - 1e-4)), ivec2(src_size) - 1);
+    vec4 sum = vec4(0.0);
+    float total = 0.0;
+    for (int sy = lo.y; sy <= hi.y; sy++) {
+        float wy = 1.0 - abs(float(sy) - centre.y) / reach.y;
+        for (int sx = lo.x; sx <= hi.x; sx++) {
+            float w = wy * (1.0 - abs(float(sx) - centre.x) / reach.x);
+            sum += w * texelFetch(inputImage, ivec2(sx, sy), 0);
+            total += w;
+        }
+    }
+    return total > 0.0 ? sum / total : texelFetch(inputImage, clamp(ivec2(centre + 0.5), ivec2(0), ivec2(src_size) - 1), 0);
+}
+
 vec3 read_rgb(ivec2 coord) {
-    vec4 rgba = texelFetch(inputImage, coord, 0);
+    vec4 rgba = fetch_source(coord);
 
     if (params.target == SPEC_BT2020_PQ) {
         // Already PQ in the right gamut: nothing to do.

@@ -75,6 +75,7 @@ pub(crate) fn converter_config(config: &PyroWaveConfig) -> Result<Option<ColorCo
         range,
     );
     converter.reference_white_nits = rgb.reference_white_nits;
+    converter.input_size = rgb.size;
     if !converter.conversion_supported() {
         return Err(converter.unsupported_conversion());
     }

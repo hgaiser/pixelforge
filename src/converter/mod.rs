@@ -211,6 +211,28 @@ impl OutputFormat {
     }
 }
 
+/// Where a picture of `input` size goes in an output of `output` size: the
+/// largest rectangle with the picture's aspect ratio, centred, as
+/// `(x, y, width, height)`. Its corner and size are even where the output's
+/// are, so a 4:2:0 chroma sample never straddles its edge.
+pub fn fit(input: (u32, u32), output: (u32, u32)) -> (u32, u32, u32, u32) {
+    let (iw, ih) = (u64::from(input.0.max(1)), u64::from(input.1.max(1)));
+    let (ow, oh) = (u64::from(output.0), u64::from(output.1));
+    if (iw, ih) == (ow, oh) {
+        return (0, 0, output.0, output.1);
+    }
+    let even = |v: u64, limit: u64| (v.div_ceil(2) * 2).clamp(2.min(limit), limit);
+    let (w, h) = if iw * oh >= ih * ow {
+        // Wider than the output: full width, bars above and below.
+        (ow, even((ow * ih + iw / 2) / iw, oh))
+    } else {
+        (even((oh * iw + ih / 2) / ih, ow), oh)
+    };
+    let x = (ow - w) / 2 / 2 * 2;
+    let y = (oh - h) / 2 / 2 * 2;
+    (x as u32, y as u32, w as u32, h as u32)
+}
+
 /// Configuration for the color converter.
 ///
 /// Colour is two decisions: [`source`](Self::source) for what the input pixels
@@ -218,10 +240,14 @@ impl OutputFormat {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub(crate) struct ColorConverterConfig {
-    /// Input frame width.
+    /// Output frame width.
     pub width: u32,
-    /// Input frame height.
+    /// Output frame height.
     pub height: u32,
+    /// The input frames' size, when it is not the output's. The shader then
+    /// scales the frame to fit the output, keeps its aspect ratio, and fills
+    /// the rest with black, see [`Self::content_rect`].
+    pub input_size: Option<(u32, u32)>,
     /// Input pixel format.
     pub input_format: RgbFormat,
     /// Output YUV format.
@@ -263,7 +289,18 @@ impl ColorConverterConfig {
             target: target_color,
             range: color_range,
             reference_white_nits: None,
+            input_size: None,
         }
+    }
+
+    /// The input frames' size.
+    pub fn input_extent(&self) -> (u32, u32) {
+        self.input_size.unwrap_or((self.width, self.height))
+    }
+
+    /// Where the picture goes in the output: `(x, y, width, height)`.
+    pub fn content_rect(&self) -> (u32, u32, u32, u32) {
+        fit(self.input_extent(), (self.width, self.height))
     }
 
     /// The value the shader gets: the override, or the source's default.
@@ -834,8 +871,11 @@ impl ColorConverter {
             );
 
             // Push constants: width, height, input_format, output_format,
-            // source, target, range, reference_white_nits.
-            let push_constants: [u32; 8] = [
+            // source, target, range, reference_white_nits, the input's size
+            // and where the picture goes in the output.
+            let (input_width, input_height) = self.config.input_extent();
+            let (rect_x, rect_y, rect_width, rect_height) = self.config.content_rect();
+            let push_constants: [u32; 14] = [
                 self.config.width,
                 self.config.height,
                 self.config.input_format as u32,
@@ -844,6 +884,12 @@ impl ColorConverter {
                 self.config.target as u32,
                 self.config.range.is_full() as u32,
                 self.config.effective_reference_white_nits().to_bits(),
+                input_width,
+                input_height,
+                rect_x,
+                rect_y,
+                rect_width,
+                rect_height,
             ];
             let push_constants_bytes: &[u8] = std::slice::from_raw_parts(
                 push_constants.as_ptr() as *const u8,
@@ -1211,6 +1257,39 @@ mod tests {
         assert_eq!(ColorSpec::Bt709Linear.reference_white_nits(), Some(80.0));
         assert_eq!(ColorSpec::Srgb.reference_white_nits(), Some(203.0));
         assert_eq!(ColorSpec::Bt2020Linear.reference_white_nits(), Some(203.0));
+    }
+
+    #[test]
+    fn fit_keeps_the_aspect_ratio() {
+        // Same size: the whole output.
+        assert_eq!(fit((1280, 720), (1280, 720)), (0, 0, 1280, 720));
+        // Same shape: the whole output, scaled.
+        assert_eq!(fit((3840, 2160), (1280, 720)), (0, 0, 1280, 720));
+        assert_eq!(fit((1280, 720), (1920, 1080)), (0, 0, 1920, 1080));
+        // A wide picture in a 4:3 output: bars above and below.
+        assert_eq!(fit((1920, 1080), (1024, 768)), (0, 96, 1024, 576));
+        // A 16:9 picture in a tall phone screen turned sideways: bars at the sides.
+        assert_eq!(fit((1920, 1080), (2400, 1080)), (240, 0, 1920, 1080));
+        // 16:10 into 16:9: an even width, centred on an even column.
+        let (x, y, w, h) = fit((2560, 1600), (1280, 720));
+        assert_eq!((y, h), (0, 720));
+        assert_eq!((w % 2, x % 2), (0, 0));
+        assert_eq!(w, 1152);
+        assert_eq!(x, 64);
+    }
+
+    #[test]
+    fn fit_never_leaves_the_output() {
+        for input in [(1, 1), (1, 4000), (4000, 1), (3, 7), (1920, 1080)] {
+            for output in [(2, 2), (640, 360), (1366, 768), (720, 1280)] {
+                let (x, y, w, h) = fit(input, output);
+                assert!(w >= 1 && h >= 1, "{input:?} in {output:?}");
+                assert!(
+                    x + w <= output.0 && y + h <= output.1,
+                    "{input:?} in {output:?}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -303,6 +303,116 @@ fn convert(
     Ok((read_luma(context, &converter, output_format)?, description))
 }
 
+/// Convert a grey picture of `width` x `height`, `grey(x, y)` at each pixel,
+/// into the `WIDTH` x `HEIGHT` output in full range, and read its luma back:
+/// for grey sRGB in and out, a luma code is the grey value itself.
+fn scale_grey(
+    context: &VideoContext,
+    encoder: &Encoder,
+    width: u32,
+    height: u32,
+    grey: impl Fn(u32, u32) -> u8,
+) -> Result<Vec<u32>, Box<dyn std::error::Error>> {
+    let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let v = grey(x, y);
+            pixels.extend_from_slice(&[v, v, v, 255]);
+        }
+    }
+    let src = unsafe { create_src_image(context, width, height, &pixels)? };
+    let mut config = ColorConverterConfig::new(
+        WIDTH,
+        HEIGHT,
+        RgbFormat::BGRA,
+        OutputFormat::NV12,
+        ColorSpec::Srgb,
+        ColorSpec::Srgb,
+        ColorRange::Full,
+    );
+    config.input_size = Some((width, height));
+    let mut converter = ColorConverter::new(context.clone(), config)?;
+    convert_into(&mut converter, src.image, encoder.input_slot()?.image())?;
+    read_luma(context, &converter, OutputFormat::NV12)
+}
+
+#[test]
+#[ignore = "requires a Vulkan Video device"]
+fn a_smaller_picture_averages_what_it_covers() -> Result<(), Box<dyn std::error::Error>> {
+    let context = context()?;
+    let (eight, _) = encoders(&context)?;
+
+    // Single-pixel black and white squares at twice the size: away from the
+    // edges, every output pixel is the average, mid-grey, not a pattern.
+    let codes = scale_grey(&context, &eight, WIDTH * 2, HEIGHT * 2, |x, y| {
+        if (x + y) % 2 == 0 { 0 } else { 255 }
+    })?;
+    for y in 1..HEIGHT - 1 {
+        for x in 1..WIDTH - 1 {
+            let got = codes[(y * WIDTH + x) as usize];
+            assert!(
+                (126..=129).contains(&got),
+                "({x}, {y}) is {got}, not mid-grey: the scale skips pixels"
+            );
+        }
+    }
+
+    // A ramp three times the size: each output pixel is the ramp at its own
+    // centre, a third of a step in, and the ramp only rises.
+    let codes = scale_grey(&context, &eight, WIDTH * 3, HEIGHT * 3, |x, _| {
+        (x / 3) as u8
+    })?;
+    for y in 0..HEIGHT {
+        for x in 1..WIDTH - 1 {
+            let got = codes[(y * WIDTH + x) as usize] as f32;
+            let want = x as f32 + 1.0 / 3.0;
+            assert!(
+                (got - want).abs() <= 1.0,
+                "({x}, {y}) is {got}, the ramp is {want}"
+            );
+            assert!(codes[(y * WIDTH + x) as usize] >= codes[(y * WIDTH + x - 1) as usize]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan Video device"]
+fn a_picture_of_another_shape_gets_black_bars() -> Result<(), Box<dyn std::error::Error>> {
+    let context = context()?;
+    let (eight, _) = encoders(&context)?;
+
+    // A square picture in the 4:1 output: 64 x 64 in the middle, black around.
+    let codes = scale_grey(&context, &eight, 256, 256, |_, _| 200)?;
+    let (rect_x, _, rect_width, _) = super::fit((256, 256), (WIDTH, HEIGHT));
+    assert_eq!((rect_x, rect_width), (96, 64));
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            let got = codes[(y * WIDTH + x) as usize];
+            let want = if (rect_x..rect_x + rect_width).contains(&x) {
+                200
+            } else {
+                0
+            };
+            assert!(got.abs_diff(want) <= 1, "({x}, {y}) is {got}, not {want}");
+        }
+    }
+
+    // Grown, the same picture is bilinear: a ramp four times smaller than the
+    // output still only rises, and does not step.
+    let codes = scale_grey(&context, &eight, WIDTH / 4, HEIGHT / 4, |x, _| {
+        (x * 4) as u8
+    })?;
+    for x in 8..WIDTH - 8 {
+        let (left, here) = (codes[x as usize - 1], codes[x as usize]);
+        assert!(
+            here >= left && here - left <= 2,
+            "column {x}: {left} then {here}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires a Vulkan Video device"]
 fn quantizers_round_rather_than_truncate() -> Result<(), Box<dyn std::error::Error>> {
@@ -724,5 +834,86 @@ fn encode_is_deterministic() -> Result<(), Box<dyn std::error::Error>> {
             println!("{codec:?} run {run}: frames that differ from run 0: {differ:?}");
         }
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan Video device"]
+fn an_encoder_scales_a_larger_source() -> Result<(), Box<dyn std::error::Error>> {
+    let context = context()?;
+    let (big_width, big_height) = (ENCODE_WIDTH * 2, ENCODE_HEIGHT * 2);
+    let rgb = RgbSource::new(RgbFormat::BGRA, ColorSpec::Srgb).with_size(big_width, big_height);
+    // The encoder's own conversion cannot scale, so even where it could
+    // convert, the shader does.
+    let mut by_encoder = Encoder::new(
+        context.clone(),
+        encode_config(Codec::H264).with_source(Source::Rgb(rgb)),
+    )?;
+    assert_eq!(by_encoder.conversion(), crate::Conversion::Shader);
+    let mut converter_config = ColorConverterConfig::new(
+        ENCODE_WIDTH,
+        ENCODE_HEIGHT,
+        RgbFormat::BGRA,
+        OutputFormat::NV12,
+        ColorSpec::Srgb,
+        ColorSpec::Srgb,
+        ColorRange::Limited,
+    );
+    converter_config.input_size = Some((big_width, big_height));
+    let mut converter = ColorConverter::new(context.clone(), converter_config)?;
+    let mut by_hand = Encoder::new(context.clone(), encode_config(Codec::H264))?;
+
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    for n in 0..4u32 {
+        let mut pixels = Vec::with_capacity((big_width * big_height * 4) as usize);
+        for y in 0..big_height {
+            for x in 0..big_width {
+                let (sx, sy) = (x + n * 5, y + n);
+                pixels.extend_from_slice(&[
+                    (sy * 3) as u8,
+                    (sx * 2 + sy) as u8,
+                    (sx ^ sy) as u8,
+                    255,
+                ]);
+            }
+        }
+        let src = unsafe { create_src_image(&context, big_width, big_height, &pixels)? };
+        let slot = by_hand.input_slot()?;
+        convert_into(&mut converter, src.image, slot.image())?;
+        a.extend(pollster::block_on(by_hand.submit(Frame::input(slot))?)?.data);
+        let image = SourceImage::new(
+            &context,
+            src.image,
+            Handoff::Device {
+                layout: vk::ImageLayout::GENERAL,
+            },
+        )?;
+        b.extend(pollster::block_on(by_encoder.submit(Frame::image(&image))?)?.data);
+        image.wait_released()?;
+    }
+    assert!(!a.is_empty());
+    assert_eq!(a, b, "the encoder's scale differs from the converter's");
+
+    // A source of yet another size switches the converter in place.
+    by_encoder.reconfigure(
+        Source::Rgb(rgb.with_size(ENCODE_WIDTH * 3, ENCODE_HEIGHT)),
+        StreamColor::default(),
+    )?;
+    assert_eq!(by_encoder.conversion(), crate::Conversion::Shader);
+    let wide = vec![128u8; (ENCODE_WIDTH * 3 * ENCODE_HEIGHT * 4) as usize];
+    let src = unsafe { create_src_image(&context, ENCODE_WIDTH * 3, ENCODE_HEIGHT, &wide)? };
+    let image = SourceImage::new(
+        &context,
+        src.image,
+        Handoff::Device {
+            layout: vk::ImageLayout::GENERAL,
+        },
+    )?;
+    assert!(
+        !pollster::block_on(by_encoder.submit(Frame::image(&image))?)?
+            .data
+            .is_empty()
+    );
+    image.wait_released()?;
     Ok(())
 }

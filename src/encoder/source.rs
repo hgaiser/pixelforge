@@ -32,6 +32,10 @@ pub struct RgbSource {
     /// [`ColorSpec::reference_white_nits`]. Only used when encoding SDR
     /// content to HDR.
     pub reference_white_nits: Option<f32>,
+    /// The frames' size, when it is not the encoder's. The colour converter
+    /// then scales each frame to fit the encoded picture, keeping its aspect
+    /// ratio, with black bars where the shapes differ.
+    pub size: Option<(u32, u32)>,
 }
 
 impl RgbSource {
@@ -41,7 +45,21 @@ impl RgbSource {
             format,
             color,
             reference_white_nits: None,
+            size: None,
         }
+    }
+
+    /// Frames of `width` × `height`, which the encoder scales to its own
+    /// size where that differs.
+    pub fn with_size(mut self, width: u32, height: u32) -> Self {
+        self.size = Some((width, height));
+        self
+    }
+
+    /// Whether frames of this source have to be scaled for an encoder of
+    /// `width` × `height`.
+    pub(crate) fn scales_to(&self, width: u32, height: u32) -> bool {
+        self.size.is_some_and(|size| size != (width, height))
     }
 
     /// Override how bright the source's white is, in nits.
@@ -184,6 +202,12 @@ fn encoder_conversion(
             "RGB input: {reason}"
         )))
     };
+    if rgb.scales_to(config.dimensions.width, config.dimensions.height) {
+        return no(format!(
+            "{:?} frames have to be scaled to {}x{}, which only the colour converter does",
+            rgb.size, config.dimensions.width, config.dimensions.height
+        ));
+    }
     if !context.has_video_encode_rgb_conversion() {
         return not_here("the device has no VK_VALVE_video_encode_rgb_conversion".to_string());
     }
@@ -243,6 +267,7 @@ fn shader_conversion(
         range,
     );
     converter.reference_white_nits = rgb.reference_white_nits;
+    converter.input_size = rgb.size;
     if !converter.conversion_supported() {
         return Err(converter.unsupported_conversion());
     }
@@ -276,6 +301,14 @@ mod tests {
             target_space(&StreamColor::Other(ColorDescription::bt709())),
             None
         );
+    }
+
+    #[test]
+    fn a_source_of_another_size_is_scaled() {
+        let rgb = RgbSource::new(RgbFormat::BGRx, ColorSpec::Srgb);
+        assert!(!rgb.scales_to(1280, 720));
+        assert!(!rgb.with_size(1280, 720).scales_to(1280, 720));
+        assert!(rgb.with_size(3840, 2160).scales_to(1280, 720));
     }
 
     #[test]
