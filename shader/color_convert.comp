@@ -17,6 +17,8 @@ layout(push_constant) uniform PushConstants {
     uint rect_y;
     uint rect_width;
     uint rect_height;
+    uint picture_width;  // the picture's size: the output's, but for a packed picture
+    uint picture_height;
 } params;
 
 // ColorSpec discriminants. One set: `source` and `target` are the same type,
@@ -143,7 +145,7 @@ const float MAX_REACH = 4.0;
 // The filter is done by hand with texelFetch, so it needs no linear filtering
 // support for the source's format and modifier.
 vec4 fetch_source(ivec2 coord) {
-    if (params.input_width == params.width && params.input_height == params.height) {
+    if (params.input_width == params.picture_width && params.input_height == params.picture_height) {
         return texelFetch(inputImage, coord, 0);
     }
     ivec2 rel = coord - ivec2(params.rect_x, params.rect_y);
@@ -275,11 +277,46 @@ vec2 chroma_420(uint x, uint y, vec3 yuv) {
     return (top + bottom) / 8.0;
 }
 
+void write_luma(uint index, uint value, bool ten_bit) {
+    if (ten_bit) atomicOr(output_data[index / 2u], value << (index % 2u * 16u));
+    else atomicOr(output_data[index / 4u], value << (index % 4u * 8u));
+}
+
+// Packed 4:4:4: full-resolution YUV as the samples of a 4:2:0 picture twice as
+// high. The upper half of the luma is the picture's luma. The chroma planes
+// hold the chroma of the even columns, and the lower half of the luma that of
+// the odd columns: U on the left, V on the right. The picture is padded to the
+// output's size with its last column and row.
+void pack_444(uint x, uint y) {
+    uint half_height = params.height / 2u;
+    if (y >= half_height) return;
+    ivec2 at = ivec2(min(x, params.picture_width - 1u), min(y, params.picture_height - 1u));
+    vec3 yuv = rgb_to_yuv(read_rgb(at));
+    bool ten_bit = params.output_format == 3u;
+    uint u = ten_bit ? q10_c(yuv.y) : q8_c(yuv.y);
+    uint v = ten_bit ? q10_c(yuv.z) : q8_c(yuv.z);
+
+    write_luma(y * params.width + x, ten_bit ? q10_y(yuv.x) : q8_y(yuv.x), ten_bit);
+    if (x % 2u == 0u) {
+        uint chroma = params.width * params.height + y * params.width + x;
+        write_luma(chroma, u, ten_bit);
+        write_luma(chroma + 1u, v, ten_bit);
+    } else {
+        uint row = (half_height + y) * params.width + x / 2u;
+        write_luma(row, u, ten_bit);
+        write_luma(row + params.width / 2u, v, ten_bit);
+    }
+}
+
 void main() {
     uint x = gl_GlobalInvocationID.x;
     uint y = gl_GlobalInvocationID.y;
 
     if (x >= params.width || y >= params.height) return;
+    if (params.picture_height != params.height) {
+        pack_444(x, y);
+        return;
+    }
 
     uint pixel_idx = y * params.width + x;
     vec3 rgb = read_rgb(ivec2(x, y));

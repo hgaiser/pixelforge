@@ -572,7 +572,7 @@ pub use encoder::{
 };
 pub use encoder::{
     Conversion, ConversionPreference, Handoff, InputSlot, RgbSource, Source, SourceImage,
-    StreamColor,
+    StreamColor, packed_yuv444_size,
 };
 pub use error::PixelForgeError;
 pub use image::{DownloadedFrame, YuvDownloader, YuvLayout, YuvUploader};

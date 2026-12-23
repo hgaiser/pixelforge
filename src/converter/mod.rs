@@ -248,6 +248,9 @@ pub(crate) struct ColorConverterConfig {
     /// scales the frame to fit the output, keeps its aspect ratio, and fills
     /// the rest with black, see [`Self::content_rect`].
     pub input_size: Option<(u32, u32)>,
+    /// The picture's size, when it is packed 4:4:4: `width` and `height` are
+    /// then [`packed_yuv444_size`](crate::packed_yuv444_size) of it.
+    pub packed_picture: Option<(u32, u32)>,
     /// Input pixel format.
     pub input_format: RgbFormat,
     /// Output YUV format.
@@ -290,17 +293,23 @@ impl ColorConverterConfig {
             range: color_range,
             reference_white_nits: None,
             input_size: None,
+            packed_picture: None,
         }
     }
 
     /// The input frames' size.
     pub fn input_extent(&self) -> (u32, u32) {
-        self.input_size.unwrap_or((self.width, self.height))
+        self.input_size.unwrap_or(self.picture_size())
+    }
+
+    /// The size of the picture in the output: all of it, unless it is packed.
+    pub fn picture_size(&self) -> (u32, u32) {
+        self.packed_picture.unwrap_or((self.width, self.height))
     }
 
     /// Where the picture goes in the output: `(x, y, width, height)`.
     pub fn content_rect(&self) -> (u32, u32, u32, u32) {
-        fit(self.input_extent(), (self.width, self.height))
+        fit(self.input_extent(), self.picture_size())
     }
 
     /// The value the shader gets: the override, or the source's default.
@@ -437,12 +446,17 @@ impl ColorConverter {
     /// Whether [`Self::reconfigure`] can switch this converter to `config`:
     /// the same size and output, which its buffers are made for.
     pub fn can_become(&self, config: &ColorConverterConfig) -> bool {
-        (config.width, config.height, config.output_format)
-            == (
-                self.config.width,
-                self.config.height,
-                self.config.output_format,
-            )
+        (
+            config.width,
+            config.height,
+            config.output_format,
+            config.packed_picture,
+        ) == (
+            self.config.width,
+            self.config.height,
+            self.config.output_format,
+            self.config.packed_picture,
+        )
     }
 
     /// Switch to `config` for subsequent conversions: its input format,
@@ -872,10 +886,11 @@ impl ColorConverter {
 
             // Push constants: width, height, input_format, output_format,
             // source, target, range, reference_white_nits, the input's size
-            // and where the picture goes in the output.
+            // where the picture goes in the output, and the picture's size.
             let (input_width, input_height) = self.config.input_extent();
             let (rect_x, rect_y, rect_width, rect_height) = self.config.content_rect();
-            let push_constants: [u32; 14] = [
+            let (picture_width, picture_height) = self.config.picture_size();
+            let push_constants: [u32; 16] = [
                 self.config.width,
                 self.config.height,
                 self.config.input_format as u32,
@@ -890,6 +905,8 @@ impl ColorConverter {
                 rect_y,
                 rect_width,
                 rect_height,
+                picture_width,
+                picture_height,
             ];
             let push_constants_bytes: &[u8] = std::slice::from_raw_parts(
                 push_constants.as_ptr() as *const u8,

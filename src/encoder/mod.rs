@@ -495,6 +495,9 @@ pub struct EncodeConfig {
     /// What the frames handed to the encoder are. YUV by default; see
     /// [`Self::with_source`].
     pub source: Source,
+    /// The picture's size, for a stream that carries it as packed 4:4:4; see
+    /// [`Self::with_packed_yuv444`].
+    pub packed_picture: Option<(u32, u32)>,
     /// Which conversion to use for an RGB source; see
     /// [`Self::with_conversion`].
     pub conversion: ConversionPreference,
@@ -506,6 +509,15 @@ pub struct EncodeConfig {
     pub encoder_tuning_mode: EncoderTuningMode,
     /// The driver's quality level; see [`Self::with_quality_level`].
     pub quality_level: u32,
+}
+
+/// The size of the 4:2:0 picture that carries a picture of `width` × `height`
+/// as packed 4:4:4, see [`EncodeConfig::with_packed_yuv444`].
+pub fn packed_yuv444_size(width: u32, height: u32) -> (u32, u32) {
+    (
+        width.next_multiple_of(64),
+        height.next_multiple_of(8).saturating_mul(2),
+    )
 }
 
 impl EncodeConfig {
@@ -534,6 +546,7 @@ impl EncodeConfig {
             initial_virtual_buffer_size_ms: 1000,
             color: StreamColor::default(),
             source: Source::Yuv,
+            packed_picture: None,
             conversion: ConversionPreference::Auto,
             encode_usage_hint: EncodeUsageHint::Default,
             encode_content_hint: EncodeContentHint::Default,
@@ -692,6 +705,40 @@ impl EncodeConfig {
     pub fn with_source(mut self, source: Source) -> Self {
         self.source = source;
         self
+    }
+
+    /// Carry the picture's full-resolution chroma in a 4:2:0 stream, for a
+    /// decoder that has no 4:4:4: "packed 4:4:4", as Nightjar unpacks it.
+    ///
+    /// The configuration's size is the picture's, and becomes the coded
+    /// picture's: [`packed_yuv444_size`]. The luma of the upper half is the
+    /// picture's. The chroma planes hold the chroma of the even columns, and
+    /// the luma of the lower half that of the odd columns, U left and V right.
+    ///
+    /// [`Self::color`] still says what the samples are. The stream itself says
+    /// SDR, whatever that is, so that no player treats the coded picture as an
+    /// HDR one: tell the decoder's side in another way.
+    ///
+    /// Needs [`Source::Rgb`] and [`ChromaFormat::Yuv420`].
+    pub fn with_packed_yuv444(mut self) -> Self {
+        let Dimensions { width, height } = self.dimensions;
+        self.packed_picture = Some((width, height));
+        let (width, height) = packed_yuv444_size(width, height);
+        self.dimensions = Dimensions { width, height };
+        self
+    }
+
+    /// What the stream says its colour is.
+    pub(crate) fn stream_color(&self) -> StreamColor {
+        match self.packed_picture {
+            Some(_) => StreamColor::Sdr {
+                range: match self.color.description().full_range {
+                    true => ColorRange::Full,
+                    false => ColorRange::Limited,
+                },
+            },
+            None => self.color,
+        }
     }
 
     /// Choose the conversion for an RGB source, rather than let

@@ -198,8 +198,18 @@ fn read_luma(
     converter: &ColorConverter,
     output_format: OutputFormat,
 ) -> Result<Vec<u32>, Box<dyn std::error::Error>> {
+    read_samples(context, converter, output_format, WIDTH * HEIGHT)
+}
+
+/// Read the converter's first `samples` samples back as code values.
+fn read_samples(
+    context: &VideoContext,
+    converter: &ColorConverter,
+    output_format: OutputFormat,
+    samples: u32,
+) -> Result<Vec<u32>, Box<dyn std::error::Error>> {
     let sample_bytes = output_format.bytes_per_sample() as u64;
-    let plane_bytes = (WIDTH * HEIGHT) as u64 * sample_bytes;
+    let plane_bytes = u64::from(samples) * sample_bytes;
     let device = context.device();
     let (readback, readback_mem) =
         unsafe { host_buffer(context, plane_bytes, vk::BufferUsageFlags::TRANSFER_DST)? };
@@ -334,6 +344,70 @@ fn scale_grey(
     let mut converter = ColorConverter::new(context.clone(), config)?;
     convert_into(&mut converter, src.image, encoder.input_slot()?.image())?;
     read_luma(context, &converter, OutputFormat::NV12)
+}
+
+#[test]
+#[ignore = "requires a Vulkan Video device"]
+fn packed_yuv444_keeps_every_sample() -> Result<(), Box<dyn std::error::Error>> {
+    let context = context()?;
+    let (eight, ten) = encoders(&context)?;
+    // Not a multiple of the padding, so the last column and row are repeated.
+    let (width, height) = (WIDTH - 7, HEIGHT / 2 - 3);
+    assert_eq!(crate::packed_yuv444_size(width, height), (WIDTH, HEIGHT));
+    let mut pixels = Vec::new();
+    for y in 0..height {
+        for x in 0..width {
+            let [r, g, b] = colour_at(x, y);
+            pixels.extend_from_slice(&[b, g, r, 255]);
+        }
+    }
+    let src = unsafe { create_src_image(&context, width, height, &pixels)? };
+
+    for (encoder, output, maximum) in [
+        (Some(&eight), OutputFormat::NV12, 255.0f32),
+        (ten.as_ref(), OutputFormat::P010, 1023.0),
+    ] {
+        let Some(encoder) = encoder else { continue };
+        let mut config = ColorConverterConfig::new(
+            WIDTH,
+            HEIGHT,
+            RgbFormat::BGRA,
+            output,
+            ColorSpec::Srgb,
+            ColorSpec::Srgb,
+            ColorRange::Full,
+        );
+        config.packed_picture = Some((width, height));
+        let mut converter = ColorConverter::new(context.clone(), config)?;
+        convert_into(&mut converter, src.image, encoder.input_slot()?.image())?;
+        let samples = read_samples(&context, &converter, output, WIDTH * HEIGHT * 3 / 2)?;
+
+        let half = HEIGHT / 2;
+        for y in 0..half {
+            for x in 0..WIDTH {
+                let [r, g, b] =
+                    colour_at(x.min(width - 1), y.min(height - 1)).map(|c| f32::from(c) / 255.0);
+                let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                let yuv = [luma, 0.5 + (b - luma) / 1.8556, 0.5 + (r - luma) / 1.5748];
+                let chroma = if x % 2 == 0 {
+                    let at = WIDTH * HEIGHT + y * WIDTH + x;
+                    [at, at + 1]
+                } else {
+                    let at = (half + y) * WIDTH + x / 2;
+                    [at, at + WIDTH / 2]
+                };
+                for (at, value) in [y * WIDTH + x, chroma[0], chroma[1]].into_iter().zip(yuv) {
+                    let got = samples[at as usize] as f32;
+                    let want = value.clamp(0.0, 1.0) * maximum;
+                    assert!(
+                        (got - want).abs() <= 1.0,
+                        "{output:?} ({x}, {y}): {got}, not {want}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]

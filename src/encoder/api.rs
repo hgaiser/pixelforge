@@ -129,7 +129,11 @@ impl Encoder {
             .converter
             .map(|c| ColorConverter::new(context.clone(), c))
             .transpose()?;
-        let inner = create_codec_encoder(&context, &config, plan.rgb_input)?;
+        let stream = EncodeConfig {
+            color: config.stream_color(),
+            ..config.clone()
+        };
+        let inner = create_codec_encoder(&context, &stream, plan.rgb_input)?;
         tracing::debug!(
             "{:?} encoder, {:?} source, conversion {:?}",
             config.codec,
@@ -606,7 +610,9 @@ impl Encoder {
         config.color = color;
         let next = plan(&self.context, &config)?;
         match (self.conversion, next.conversion, next.converter) {
-            (Conversion::None, Conversion::None, _) => self.inner.set_color(color)?,
+            (Conversion::None, Conversion::None, _) => {
+                self.inner.set_color(config.stream_color())?
+            }
             (Conversion::Shader, Conversion::Shader, Some(next_converter))
                 if self
                     .converter
@@ -619,8 +625,8 @@ impl Encoder {
                     .expect("a shader conversion has a converter");
                 let old = converter.config().clone();
                 converter.reconfigure(next_converter)?;
-                if color != self.config.color
-                    && let Err(e) = self.inner.set_color(color)
+                if config.stream_color() != self.config.stream_color()
+                    && let Err(e) = self.inner.set_color(config.stream_color())
                 {
                     let _ = converter.reconfigure(old);
                     return Err(e);

@@ -16,7 +16,8 @@ const COLOR_CONVERT_SPIRV_BYTES: &[u8] = include_bytes!("../../shader/color_conv
 ///
 /// The shader expects:
 /// - Push constants: width, height, input_format, output_format, source, target, range,
-///   reference_white_nits, input_width, input_height, rect_x, rect_y, rect_width, rect_height (14 × u32)
+///   reference_white_nits, input_width, input_height, rect_x, rect_y, rect_width, rect_height,
+///   picture_width, picture_height (16 × u32)
 /// - Binding 0: Input image (sampler2D)
 /// - Binding 1: Output buffer (YUV data)
 ///
@@ -75,9 +76,10 @@ pub fn create_converter(
     let push_constant_range = vk::PushConstantRange::default()
         .stage_flags(vk::ShaderStageFlags::COMPUTE)
         .offset(0)
-        // 14 x u32: width, height, input_format, output_format, source, target, range,
-        // reference_white_nits (f32), input_width, input_height, rect_x, rect_y, rect_width, rect_height.
-        .size(56);
+        // 16 x u32: width, height, input_format, output_format, source, target, range,
+        // reference_white_nits (f32), input_width, input_height, rect_x, rect_y, rect_width, rect_height,
+        // picture_width, picture_height.
+        .size(64);
 
     let pipeline_layout_info = vk::PipelineLayoutCreateInfo::default()
         .set_layouts(std::slice::from_ref(&descriptor_set_layout))
