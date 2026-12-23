@@ -105,7 +105,7 @@ impl RgbConversionCaps {
         // The matrix coefficients code the stream carries (H.273 numbering).
         let model = match desc.matrix_coefficients {
             ColorDescription::MATRIX_BT709 => Model::YCBCR_709,
-            5 | 6 => Model::YCBCR_601,
+            5 | ColorDescription::MATRIX_BT601 => Model::YCBCR_601,
             ColorDescription::MATRIX_BT2020_NCL => Model::YCBCR_2020,
             other => {
                 return Err(PixelForgeError::InvalidInput(format!(

@@ -110,6 +110,7 @@ pub(crate) struct Plan {
 pub(crate) fn target_space(color: &StreamColor) -> Option<(ColorSpec, ColorRange)> {
     match *color {
         StreamColor::Sdr { range } => Some((ColorSpec::Srgb, range)),
+        StreamColor::Sdr601 { range } => Some((ColorSpec::Bt601, range)),
         StreamColor::Hdr10 { range } => Some((ColorSpec::Bt2020Pq, range)),
         StreamColor::Hlg { range } => Some((ColorSpec::Bt2020Hlg, range)),
         StreamColor::Other(_) => None,
@@ -241,7 +242,10 @@ fn encoder_conversion(
     if !context.has_video_encode_rgb_conversion() {
         return not_here("the device has no VK_VALVE_video_encode_rgb_conversion".to_string());
     }
-    if rgb.color != target {
+    // BT.601 is sRGB with another matrix.
+    let only_matrix =
+        rgb.color == target || (rgb.color == ColorSpec::Srgb && target == ColorSpec::Bt601);
+    if !only_matrix {
         return no(format!(
             "{:?} to {target:?} needs more than a YUV matrix",
             rgb.color
@@ -322,11 +326,16 @@ mod tests {
             }),
             Some((ColorSpec::Bt2020Pq, ColorRange::Full))
         );
-        let bt601 = ColorDescription {
-            matrix_coefficients: 6,
-            ..ColorDescription::bt709()
-        };
-        assert_eq!(target_space(&StreamColor::Other(bt601)), None);
+        assert_eq!(
+            target_space(&StreamColor::Sdr601 {
+                range: ColorRange::Limited
+            }),
+            Some((ColorSpec::Bt601, ColorRange::Limited))
+        );
+        assert_eq!(
+            target_space(&StreamColor::Other(ColorDescription::bt601())),
+            None
+        );
         // Even when the codes say BT.709: an RGB source names its target.
         assert_eq!(
             target_space(&StreamColor::Other(ColorDescription::bt709())),
