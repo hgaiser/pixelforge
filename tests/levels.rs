@@ -1,10 +1,10 @@
-//! H.264 and H.265 level verification.
+//! H.264, H.265, and AV1 level verification.
 //!
 //! Encodes streams that ask for 16 references and checks, with ffmpeg's
-//! `trace_headers`, that the SPS gives a DPB that its level allows (H.264
-//! A.3.1, H.265 A.4.2), and for H.265 the level that the stream's size and
-//! frame rate need. Strict decoders (Apple VideoToolbox) stop on a stream
-//! whose DPB breaks its level.
+//! `trace_headers`, that H.264 and H.265 give a DPB that their level allows
+//! (H.264 A.3.1, H.265 A.4.2), and that H.265 and AV1 give the level that the
+//! stream's size and frame rate need. Strict decoders (Apple VideoToolbox,
+//! Chromium's WebCodecs for AV1) reject a stream that breaks its level.
 //!
 //! Ignored by default: requires a Vulkan Video device and ffmpeg. Run with
 //! `cargo test -- --ignored`.
@@ -55,7 +55,7 @@ fn levels() -> Result<(), Box<dyn std::error::Error>> {
 
     let dir = common::scratch_dir("levels");
     // H.265 `general_level_idc` is 30 times the level. 4K at 120 fps needs
-    // level 5.2 for its sample rate.
+    // level 5.2 for its sample rate. AV1 uses `seq_level_idx` from Annex A.3.
     let cases = [
         case(Codec::H264, 1920, 1080, 120, None),
         case(Codec::H264, 3840, 2160, 60, None),
@@ -64,6 +64,10 @@ fn levels() -> Result<(), Box<dyn std::error::Error>> {
         case(Codec::H265, 2736, 1260, 120, Some(153)),
         case(Codec::H265, 3840, 2160, 80, Some(156)),
         case(Codec::H265, 3840, 2160, 120, Some(156)),
+        case(Codec::AV1, 1920, 1200, 60, Some(9)),
+        case(Codec::AV1, 1920, 1080, 120, Some(12)),
+        case(Codec::AV1, 3840, 2160, 60, Some(13)),
+        case(Codec::AV1, 3840, 2160, 120, Some(14)),
     ];
 
     let mut failures = Vec::new();
@@ -104,7 +108,7 @@ fn run_case(
     let config = match case.codec {
         Codec::H264 => EncodeConfig::h264(case.width, case.height),
         Codec::H265 => EncodeConfig::h265(case.width, case.height),
-        Codec::AV1 => return Err("AV1 has no DPB in its levels".into()),
+        Codec::AV1 => EncodeConfig::av1(case.width, case.height),
     }
     .with_rate_control(RateControl::Cqp { qp: 30 })
     .with_chroma_format(ChromaFormat::Yuv420)
@@ -131,12 +135,27 @@ fn run_case(
     encoder.flush()?;
     drop(file);
 
-    let trace = Command::new("ffmpeg")
-        .args(["-hide_banner", "-loglevel", "trace", "-i"])
+    let mut ffmpeg = Command::new("ffmpeg");
+    ffmpeg.args(["-hide_banner", "-loglevel", "trace"]);
+    if case.codec == Codec::AV1 {
+        ffmpeg.args(["-f", "obu"]);
+    }
+    let trace = ffmpeg
+        .arg("-i")
         .arg(&output)
         .args(["-c", "copy", "-bsf:v", "trace_headers", "-f", "null", "-"])
         .output()?;
     let log = String::from_utf8_lossy(&trace.stderr);
+
+    // AV1's levels say nothing about the DPB.
+    if case.codec == Codec::AV1 {
+        let level = traced_value(&log, "seq_level_idx[0]").ok_or("no level in the AV1 trace")?;
+        let summary = format!("seq_level_idx[0] {level}");
+        if case.level_idc.is_some_and(|expected| expected != level) {
+            return Err(format!("{summary}: expected {:?}", case.level_idc).into());
+        }
+        return Ok(summary);
+    }
 
     let (level_name, dpb_name) = match case.codec {
         Codec::H264 => ("level_idc", "max_dec_frame_buffering"),

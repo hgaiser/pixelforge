@@ -12,6 +12,7 @@
 //! instead of forcing a key frame.
 
 mod init;
+mod level;
 mod record;
 mod references;
 mod session_params;
@@ -59,6 +60,9 @@ pub(crate) struct Av1 {
     /// The frame size the device codes: the display size aligned up to
     /// `codedPictureAlignment`. The sequence header must allow it.
     coded_size: vk::Extent2D,
+    /// `seq_level_idx` for operating point 0, chosen from `coded_size` and
+    /// the frame rate and capped by `VkVideoEncodeAV1CapabilitiesKHR::max_level`.
+    seq_level_idx: ash::vk::native::StdVideoAV1Level,
 }
 
 /// The frame size a device that codes pictures at `alignment` gives a frame
