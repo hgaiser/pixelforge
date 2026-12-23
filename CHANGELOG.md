@@ -5,11 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.18.0] - 24-12-2026
 
 ### Added
 
-- Add BT.601 SDR output with `StreamColor::Sdr601` and `ColorSpec::Bt601`, for clients that ask for it, @freender (#72)
+- Add BT.601 SDR output with `StreamColor::Sdr601` and `ColorSpec::Bt601`, for clients that ask for it. (#72, @freender)
 
 ### Changed
 
@@ -17,8 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Write the AV1 level that the size and frame rate need, not always 3.1: Chrome refused larger streams, @hypertxtc (#73)
-- Name the colours of an AV1 stream in HLG correctly: its transfer function was given as BT.709.
+- Write the AV1 level that the size and frame rate need, not always 3.1: Chrome refused streams above 720p. (#73, @hypertxtc)
+- Name the transfer function of AV1 streams in HLG as HLG, not BT.709.
 
 ## [0.17.0] - 23-12-2026
 
