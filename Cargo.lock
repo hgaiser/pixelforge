@@ -256,7 +256,7 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pixelforge"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "env_logger",
  "futures-channel",
