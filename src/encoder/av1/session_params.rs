@@ -26,21 +26,6 @@ impl Av1 {
         let frame_width_bits = 32 - (width - 1).leading_zeros();
         let frame_height_bits = 32 - (height - 1).leading_zeros();
 
-        let av1_color_primaries = match desc.color_primaries {
-            6 => ash::vk::native::StdVideoAV1ColorPrimaries_STD_VIDEO_AV1_COLOR_PRIMARIES_BT_601,
-            9 => ash::vk::native::StdVideoAV1ColorPrimaries_STD_VIDEO_AV1_COLOR_PRIMARIES_BT_2020,
-            _ => ash::vk::native::StdVideoAV1ColorPrimaries_STD_VIDEO_AV1_COLOR_PRIMARIES_BT_709,
-        };
-        let av1_transfer = match desc.transfer_characteristics {
-            6 => ash::vk::native::StdVideoAV1TransferCharacteristics_STD_VIDEO_AV1_TRANSFER_CHARACTERISTICS_BT_601,
-            16 => ash::vk::native::StdVideoAV1TransferCharacteristics_STD_VIDEO_AV1_TRANSFER_CHARACTERISTICS_SMPTE_2084,
-            _ => ash::vk::native::StdVideoAV1TransferCharacteristics_STD_VIDEO_AV1_TRANSFER_CHARACTERISTICS_BT_709,
-        };
-        let av1_matrix = match desc.matrix_coefficients {
-            6 => ash::vk::native::StdVideoAV1MatrixCoefficients_STD_VIDEO_AV1_MATRIX_COEFFICIENTS_BT_601,
-            9 => ash::vk::native::StdVideoAV1MatrixCoefficients_STD_VIDEO_AV1_MATRIX_COEFFICIENTS_BT_2020_NCL,
-            _ => ash::vk::native::StdVideoAV1MatrixCoefficients_STD_VIDEO_AV1_MATRIX_COEFFICIENTS_BT_709,
-        };
         let av1_full_range = if desc.full_range { 1 } else { 0 };
 
         let color_config_flags = ash::vk::native::StdVideoAV1ColorConfigFlags {
@@ -71,9 +56,10 @@ impl Av1 {
             subsampling_x,
             subsampling_y,
             reserved1: 0,
-            color_primaries: av1_color_primaries,
-            transfer_characteristics: av1_transfer,
-            matrix_coefficients: av1_matrix,
+            // AV1 numbers these as H.273 does.
+            color_primaries: desc.color_primaries.into(),
+            transfer_characteristics: desc.transfer_characteristics.into(),
+            matrix_coefficients: desc.matrix_coefficients.into(),
             // 4:2:0 chroma sits on the left luma sample, midway between the
             // two rows. Only 4:2:0 writes a position at all.
             chroma_sample_position: if subsampling_x == 1 && subsampling_y == 1 {

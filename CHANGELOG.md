@@ -9,7 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Add BT.601 SDR output with `StreamColor::Sdr601` and `ColorSpec::Bt601`, for clients that ask for it.
+- Add BT.601 SDR output with `StreamColor::Sdr601` and `ColorSpec::Bt601`, for clients that ask for it, @freender (#72)
+
+### Changed
+
+- `StreamColor` and `ColorSpec` have a new variant each. Code that matches on them must handle it.
+
+### Fixed
+
+- Write the AV1 level that the size and frame rate need, not always 3.1: Chrome refused larger streams, @hypertxtc (#73)
+- Name the colours of an AV1 stream in HLG correctly: its transfer function was given as BT.709.
 
 ## [0.17.0] - 23-12-2026
 

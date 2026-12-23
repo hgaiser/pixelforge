@@ -238,6 +238,61 @@ fn rgb_input_encodes_every_codec() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Each codec's stream names the colours it was encoded for, as ffprobe reads
+/// them.
+#[test]
+#[ignore = "requires a Vulkan Video device and ffprobe"]
+fn the_stream_names_its_colours() -> Result<(), Box<dyn std::error::Error>> {
+    let range = ColorRange::Limited;
+    let colors = [
+        (StreamColor::Sdr { range }, "tv,bt709,bt709,bt709"),
+        (
+            StreamColor::Sdr601 { range },
+            "tv,smpte170m,smpte170m,smpte170m",
+        ),
+        (StreamColor::Hdr10 { range }, "tv,bt2020nc,smpte2084,bt2020"),
+        (
+            StreamColor::Hlg { range },
+            "tv,bt2020nc,arib-std-b67,bt2020",
+        ),
+    ];
+    let dir = common::scratch_dir("colours");
+    for (codec, extension) in [
+        (Codec::H264, "h264"),
+        (Codec::H265, "h265"),
+        (Codec::AV1, "obu"),
+    ] {
+        let context = match context(codec) {
+            Ok(context) => context,
+            Err(e) => {
+                eprintln!("{codec:?}: no encoder on this device ({e})");
+                continue;
+            }
+        };
+        let src = source(&context, 0)?;
+        let image = source_image(&context, &src)?;
+        for (color, expected) in colors {
+            let mut encoder = Encoder::new(
+                context.clone(),
+                encode_config(codec)
+                    .with_source(rgb(RgbFormat::BGRA))
+                    .with_color(color),
+            )?;
+            let packet = pollster::block_on(encoder.submit(Frame::image(&image))?)?;
+            let path = dir.join(format!("out.{extension}"));
+            std::fs::write(&path, &packet.data)?;
+            let output = std::process::Command::new("ffprobe")
+                .args(["-v", "error", "-of", "csv=p=0", "-show_entries"])
+                .arg("stream=color_range,color_space,color_transfer,color_primaries")
+                .arg(&path)
+                .output()?;
+            let named = String::from_utf8(output.stdout)?;
+            assert_eq!(named.trim(), expected, "{codec:?} {color:?}");
+        }
+    }
+    Ok(())
+}
+
 /// `supports_rgb_encode_input` must agree with what an encoder forced to
 /// convert can actually be created for, on every device: one that answers
 /// yes for something the encoder then refuses would make `Auto` fail, and one
