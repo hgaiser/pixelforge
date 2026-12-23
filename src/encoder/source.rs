@@ -127,6 +127,22 @@ fn shader_output(chroma_format: ChromaFormat, bit_depth: BitDepth) -> Option<Out
     }
 }
 
+/// Check that a packed picture and the coded size agree: both are public.
+fn check_packed_size(config: &EncodeConfig) -> Result<()> {
+    let Some((width, height)) = config.packed_picture else {
+        return Ok(());
+    };
+    let coded = (config.dimensions.width, config.dimensions.height);
+    let expected = super::packed_yuv444_size(width, height);
+    if width == 0 || height == 0 || coded != expected {
+        return Err(PixelForgeError::InvalidInput(format!(
+            "a {width}x{height} picture packs into {}x{}, not {}x{}",
+            expected.0, expected.1, coded.0, coded.1
+        )));
+    }
+    Ok(())
+}
+
 /// Pick the conversion for `config` on this device.
 pub(crate) fn plan(context: &VideoContext, config: &EncodeConfig) -> Result<Plan> {
     let rgb = match config.source {
@@ -162,6 +178,7 @@ pub(crate) fn plan(context: &VideoContext, config: &EncodeConfig) -> Result<Plan
             "packed 4:4:4 is carried in a 4:2:0 stream".to_string(),
         ));
     }
+    check_packed_size(config)?;
     let encoder = encoder_conversion(context, config, &rgb, target);
     let shader = shader_conversion(context, config, &rgb, target, range);
 
@@ -344,6 +361,16 @@ mod tests {
                 range: ColorRange::Full
             }
         );
+    }
+
+    #[test]
+    fn a_packed_picture_has_to_fit_the_coded_size() {
+        let mut config = EncodeConfig::h265(1920, 1080);
+        assert!(check_packed_size(&config).is_ok());
+        config = config.with_packed_yuv444();
+        assert!(check_packed_size(&config).is_ok());
+        config.dimensions.height = 1080;
+        assert!(check_packed_size(&config).is_err());
     }
 
     #[test]

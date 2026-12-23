@@ -885,7 +885,7 @@ impl ColorConverter {
             );
 
             // Push constants: width, height, input_format, output_format,
-            // source, target, range, reference_white_nits, the input's size
+            // source, target, range, reference_white_nits, the input's size,
             // where the picture goes in the output, and the picture's size.
             let (input_width, input_height) = self.config.input_extent();
             let (rect_x, rect_y, rect_width, rect_height) = self.config.content_rect();

@@ -1309,6 +1309,24 @@ pub(crate) fn query_video_caps(
     })
 }
 
+/// The coded extent for a picture of `size`: aligned to lcm(codec block size,
+/// device granularity), then clamped up to the device minimum and re-aligned.
+pub(crate) fn aligned_extent(
+    size: (u32, u32),
+    align_unit: u32,
+    granularity: vk::Extent2D,
+    min: vk::Extent2D,
+) -> (u32, u32) {
+    let side = |size: u32, granularity: u32, min: u32| {
+        let align = lcm(align_unit, granularity.max(1));
+        align_up(align_up(size, align).max(min), align)
+    };
+    (
+        side(size.0, granularity.width, min.width),
+        side(size.1, granularity.height, min.height),
+    )
+}
+
 /// Query capabilities, create the video session, DPB images, command resources,
 /// the encode pipeline and the GOP structure — the ~85% of encoder
 /// initialization that is identical across codecs.
@@ -1328,19 +1346,13 @@ pub(crate) fn build_encoder_common(req: CommonInitRequest) -> Result<CommonInit>
     let capabilities = req.caps;
     check_b_frame_support(config, req.b_frame_support)?;
 
-    // Align the coded extent to lcm(codec block size, device granularity), then
-    // clamp up to the device minimum and re-align.
     let gran_w = capabilities.picture_access_granularity.width.max(1);
     let gran_h = capabilities.picture_access_granularity.height.max(1);
-    let align_w = lcm(req.align_unit, gran_w);
-    let align_h = lcm(req.align_unit, gran_h);
-    let aligned_width = align_up(
-        align_up(width, align_w).max(capabilities.min_coded_extent.width),
-        align_w,
-    );
-    let aligned_height = align_up(
-        align_up(height, align_h).max(capabilities.min_coded_extent.height),
-        align_h,
+    let (aligned_width, aligned_height) = aligned_extent(
+        (width, height),
+        req.align_unit,
+        capabilities.picture_access_granularity,
+        capabilities.min_coded_extent,
     );
     if aligned_width > capabilities.max_coded_extent.width
         || aligned_height > capabilities.max_coded_extent.height

@@ -591,7 +591,9 @@ impl Encoder {
     /// nothing, so it is cheap to make for every frame.
     ///
     /// A new colour makes the next frame an IDR/key frame carrying the new
-    /// header. The conversion follows:
+    /// header. The header of a packed 4:4:4 stream does not name the colour
+    /// ([`EncodeConfig::with_packed_yuv444`]), so there a change does not show
+    /// in the stream. The conversion follows:
     ///
     /// - with [`Conversion::Shader`] kept, the colour converter switches in
     ///   place;

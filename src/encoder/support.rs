@@ -1,7 +1,7 @@
 //! Device support queries for encode formats.
 
 use super::bframes::{BFrameSupport, av1_support, h264_support, h265_support};
-use super::codec::query_video_capabilities;
+use super::codec::{aligned_extent, query_video_capabilities};
 use super::profile::{av1_profile, h264_profile_idc, h265_profile_idc};
 use super::rgb::rgb_conversion_profile;
 use super::{BitDepth, ChromaFormat, Codec};
@@ -17,6 +17,9 @@ pub(crate) struct ProfileCaps {
     pub b_frames: BFrameSupport,
     /// `VkVideoEncodeCapabilitiesKHR::maxQualityLevels`.
     pub max_quality_levels: u32,
+    pub picture_access_granularity: vk::Extent2D,
+    pub min_coded_extent: vk::Extent2D,
+    pub max_coded_extent: vk::Extent2D,
 }
 
 /// Why [`VideoContext::query_encode_profile`] has no answer to give.
@@ -51,6 +54,43 @@ impl VideoContext {
             result,
         )
         .is_some()
+    }
+
+    /// Check whether the device can encode pictures of `width` x `height` with
+    /// `codec` in the given chroma format and bit depth: whether an
+    /// [`Encoder`](crate::Encoder) of that size is within the device's limit.
+    /// For packed 4:4:4, ask for
+    /// [`packed_yuv444_size`](crate::packed_yuv444_size).
+    pub fn supports_encode_size(
+        &self,
+        codec: Codec,
+        chroma_format: ChromaFormat,
+        bit_depth: BitDepth,
+        width: u32,
+        height: u32,
+    ) -> bool {
+        if !self.supports_encode(codec) {
+            return false;
+        }
+        let align_unit = match codec {
+            Codec::H264 => super::h264::MB_SIZE,
+            Codec::H265 => super::h265::CTB_SIZE,
+            Codec::AV1 => super::av1::SUPERBLOCK_SIZE,
+        };
+        let result = self.query_encode_profile(codec, chroma_format, bit_depth, None, |_, caps| {
+            let (width, height) = aligned_extent(
+                (width, height),
+                align_unit,
+                caps.picture_access_granularity,
+                caps.min_coded_extent,
+            );
+            width <= caps.max_coded_extent.width && height <= caps.max_coded_extent.height
+        });
+        report(
+            &format!("{codec:?} size limit {chroma_format:?} {bit_depth:?}"),
+            result,
+        )
+        .unwrap_or(false)
     }
 
     /// Check what the device can do with B-frames for `codec` in the given
@@ -152,10 +192,16 @@ impl VideoContext {
                 match query_video_capabilities(self, &profile_info, &mut caps) {
                     vk::Result::SUCCESS => {
                         let max_active = caps.max_active_reference_pictures;
+                        let picture_access_granularity = caps.picture_access_granularity;
+                        let min_coded_extent = caps.min_coded_extent;
+                        let max_coded_extent = caps.max_coded_extent;
                         let vendor_id = self.device_properties().vendor_id;
                         let caps = ProfileCaps {
                             b_frames: $b_frames(vendor_id, &codec_caps, max_active),
                             max_quality_levels: encode_caps.max_quality_levels,
+                            picture_access_granularity,
+                            min_coded_extent,
+                            max_coded_extent,
                         };
                         Ok(then(&profile_info, caps))
                     }

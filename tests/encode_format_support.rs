@@ -45,6 +45,40 @@ fn query_matches_encoder_creation() {
 
 #[test]
 #[ignore = "requires a Vulkan Video device"]
+fn size_query_matches_encoder_creation() {
+    common::init_logging();
+    let context = VideoContextBuilder::new()
+        .app_name("pixelforge-test")
+        .build()
+        .expect("no Vulkan video device");
+    let (chroma, depth) = (ChromaFormat::Yuv420, BitDepth::Eight);
+    for codec in [Codec::H264, Codec::H265, Codec::AV1] {
+        if !context.supports_encode(codec) {
+            assert!(!context.supports_encode_size(codec, chroma, depth, 1280, 720));
+            continue;
+        }
+        assert!(context.supports_encode_size(codec, chroma, depth, 1280, 720));
+        // The largest height: the encoder takes it, and not one block more.
+        let fits = |height| context.supports_encode_size(codec, chroma, depth, 1280, height);
+        let largest = (1..=1024).map(|n| n * 64).rfind(|&height| fits(height));
+        let largest = largest.expect("some height fits");
+        eprintln!("{codec:?}: up to {largest} lines");
+        for (height, works) in [(largest, true), (largest + 64, false)] {
+            let mut config = config(codec, chroma, depth);
+            config.dimensions.height = height;
+            let created = Encoder::new(context.clone(), config);
+            assert_eq!(
+                created.is_ok(),
+                works,
+                "{codec:?} {height}: {:?}",
+                created.err()
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a Vulkan Video device"]
 fn eight_bit_420_matches_supports_encode() {
     common::init_logging();
     let context = VideoContextBuilder::new()
