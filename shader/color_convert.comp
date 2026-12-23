@@ -28,6 +28,7 @@ layout(push_constant) uniform PushConstants {
 #define SPEC_BT2020_LINEAR  2u
 #define SPEC_BT2020_PQ      3u
 #define SPEC_BT2020_HLG     4u
+#define SPEC_BT601          5u
 
 // Source image sampled directly — eliminates the image-to-buffer copy.
 layout(binding = 0) uniform sampler2D inputImage;
@@ -46,6 +47,17 @@ const float BT709_U_B = 0.5000;
 const float BT709_V_R = 0.5000;
 const float BT709_V_G = -0.4542;
 const float BT709_V_B = -0.0458;
+
+// BT.601 conversion coefficients (SDR, for clients that ask for it).
+const float BT601_Y_R = 0.2990;
+const float BT601_Y_G = 0.5870;
+const float BT601_Y_B = 0.1140;
+const float BT601_U_R = -0.1687;
+const float BT601_U_G = -0.3313;
+const float BT601_U_B = 0.5000;
+const float BT601_V_R = 0.5000;
+const float BT601_V_G = -0.4187;
+const float BT601_V_B = -0.0813;
 
 // BT.2020 conversion coefficients (HDR).
 const float BT2020_Y_R = 0.2627;
@@ -220,6 +232,10 @@ vec3 rgb_to_yuv(vec3 rgb) {
         yr = BT2020_Y_R; yg = BT2020_Y_G; yb = BT2020_Y_B;
         ur = BT2020_U_R; ug = BT2020_U_G; ub = BT2020_U_B;
         vr = BT2020_V_R; vg = BT2020_V_G; vb = BT2020_V_B;
+    } else if (params.target == SPEC_BT601) {
+        yr = BT601_Y_R; yg = BT601_Y_G; yb = BT601_Y_B;
+        ur = BT601_U_R; ug = BT601_U_G; ub = BT601_U_B;
+        vr = BT601_V_R; vg = BT601_V_G; vb = BT601_V_B;
     } else {
         // BT.709 (default)
         yr = BT709_Y_R; yg = BT709_Y_G; yb = BT709_Y_B;

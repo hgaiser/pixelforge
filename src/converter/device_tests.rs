@@ -180,6 +180,8 @@ fn expected_code(
     }
     let y = if matches!(target, ColorSpec::Bt2020Pq | ColorSpec::Bt2020Hlg) {
         0.2627f32 * v[0] + 0.6780f32 * v[1] + 0.0593f32 * v[2]
+    } else if target == ColorSpec::Bt601 {
+        0.299f32 * v[0] + 0.587f32 * v[1] + 0.114f32 * v[2]
     } else {
         0.2126f32 * v[0] + 0.7152f32 * v[1] + 0.0722f32 * v[2]
     }
@@ -566,6 +568,7 @@ fn every_conversion_matches_the_model() -> Result<(), Box<dyn std::error::Error>
 
     let supported = [
         (ColorSpec::Srgb, ColorSpec::Srgb),
+        (ColorSpec::Srgb, ColorSpec::Bt601),
         (ColorSpec::Srgb, ColorSpec::Bt2020Pq),
         (ColorSpec::Bt709Linear, ColorSpec::Bt2020Pq),
         (ColorSpec::Bt2020Linear, ColorSpec::Bt2020Pq),
@@ -642,6 +645,7 @@ fn unsupported_conversions_are_refused() -> Result<(), Box<dyn std::error::Error
         (ColorSpec::Bt709Linear, ColorSpec::Srgb),
         (ColorSpec::Bt2020Linear, ColorSpec::Srgb),
         (ColorSpec::Bt2020Pq, ColorSpec::Srgb),
+        (ColorSpec::Bt2020Pq, ColorSpec::Bt601),
         // Video cannot be encoded in a linear space.
         (ColorSpec::Srgb, ColorSpec::Bt709Linear),
         (ColorSpec::Srgb, ColorSpec::Bt2020Linear),

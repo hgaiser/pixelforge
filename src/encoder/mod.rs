@@ -327,6 +327,11 @@ pub enum StreamColor {
         /// The luma and chroma range.
         range: ColorRange,
     },
+    /// SDR in BT.601 (525 lines): primaries, transfer and matrix.
+    Sdr601 {
+        /// The luma and chroma range.
+        range: ColorRange,
+    },
     /// HDR10: BT.2020 primaries and matrix, with the PQ transfer.
     Hdr10 {
         /// The luma and chroma range.
@@ -357,6 +362,7 @@ impl StreamColor {
     pub fn description(&self) -> ColorDescription {
         match *self {
             Self::Sdr { range } => ColorDescription::bt709().with_full_range(range.is_full()),
+            Self::Sdr601 { range } => ColorDescription::bt601().with_full_range(range.is_full()),
             Self::Hdr10 { range } => ColorDescription::bt2020_pq().with_full_range(range.is_full()),
             Self::Hlg { range } => ColorDescription::bt2020_hlg().with_full_range(range.is_full()),
             Self::Other(desc) => desc,
@@ -371,11 +377,11 @@ impl StreamColor {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
 pub struct ColorDescription {
-    /// Color primaries (1=BT.709, 9=BT.2020).
+    /// Color primaries (1=BT.709, 6=BT.601, 9=BT.2020).
     pub color_primaries: u8,
-    /// Transfer characteristics (1=BT.709, 16=ST2084/PQ).
+    /// Transfer characteristics (1=BT.709, 6=BT.601, 16=ST2084/PQ).
     pub transfer_characteristics: u8,
-    /// Matrix coefficients (1=BT.709, 9=BT.2020 NCL).
+    /// Matrix coefficients (1=BT.709, 6=BT.601, 9=BT.2020 NCL).
     pub matrix_coefficients: u8,
     /// Full range (true) or limited/TV range (false).
     pub full_range: bool,
@@ -384,11 +390,14 @@ pub struct ColorDescription {
 impl ColorDescription {
     // H.273 code points for the fields above.
     const PRIMARIES_BT709: u8 = 1;
+    const PRIMARIES_BT601: u8 = 6;
     const PRIMARIES_BT2020: u8 = 9;
     const TRANSFER_BT709: u8 = 1;
+    const TRANSFER_BT601: u8 = 6;
     const TRANSFER_ST2084_PQ: u8 = 16;
     const TRANSFER_ARIB_STD_B67: u8 = 18;
     const MATRIX_BT709: u8 = 1;
+    const MATRIX_BT601: u8 = 6;
     const MATRIX_BT2020_NCL: u8 = 9;
 
     /// BT.709 color description (standard SDR, limited range).
@@ -397,6 +406,16 @@ impl ColorDescription {
             color_primaries: Self::PRIMARIES_BT709,
             transfer_characteristics: Self::TRANSFER_BT709,
             matrix_coefficients: Self::MATRIX_BT709,
+            full_range: false,
+        }
+    }
+
+    /// BT.601 color description (525-line SDR, limited range).
+    pub fn bt601() -> Self {
+        Self {
+            color_primaries: Self::PRIMARIES_BT601,
+            transfer_characteristics: Self::TRANSFER_BT601,
+            matrix_coefficients: Self::MATRIX_BT601,
             full_range: false,
         }
     }
@@ -692,7 +711,7 @@ impl EncodeConfig {
     /// Set what the stream says about its colours.
     ///
     /// For [`Source::Rgb`] it is also what the encoder converts to:
-    /// [`StreamColor::Sdr`] or [`StreamColor::Hdr10`].
+    /// any [`StreamColor`] but [`StreamColor::Other`].
     pub fn with_color(mut self, color: StreamColor) -> Self {
         self.color = color;
         self
@@ -730,14 +749,15 @@ impl EncodeConfig {
 
     /// What the stream says its colour is.
     pub(crate) fn stream_color(&self) -> StreamColor {
-        match self.packed_picture {
-            Some(_) => StreamColor::Sdr {
-                range: match self.color.description().full_range {
+        match (self.packed_picture, self.color) {
+            // Already SDR, and the matrix has to be the one of the samples.
+            (None, color) | (Some(_), color @ StreamColor::Sdr601 { .. }) => color,
+            (Some(_), color) => StreamColor::Sdr {
+                range: match color.description().full_range {
                     true => ColorRange::Full,
                     false => ColorRange::Limited,
                 },
             },
-            None => self.color,
         }
     }
 
