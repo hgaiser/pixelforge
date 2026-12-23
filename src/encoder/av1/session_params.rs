@@ -146,7 +146,7 @@ impl Av1 {
                     ),
             },
             operating_point_idc: 0,
-            seq_level_idx: 5, // Level 3.1
+            seq_level_idx: self.seq_level_idx as u8,
             seq_tier: 0,
             initial_display_delay_minus_1: 0,
             decoder_buffer_delay: 0,
