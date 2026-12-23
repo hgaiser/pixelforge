@@ -711,7 +711,7 @@ impl EncodeConfig {
     /// Set what the stream says about its colours.
     ///
     /// For [`Source::Rgb`] it is also what the encoder converts to:
-    /// [`StreamColor::Sdr`] or [`StreamColor::Hdr10`].
+    /// any [`StreamColor`] but [`StreamColor::Other`].
     pub fn with_color(mut self, color: StreamColor) -> Self {
         self.color = color;
         self
@@ -749,14 +749,15 @@ impl EncodeConfig {
 
     /// What the stream says its colour is.
     pub(crate) fn stream_color(&self) -> StreamColor {
-        match self.packed_picture {
-            Some(_) => StreamColor::Sdr {
-                range: match self.color.description().full_range {
+        match (self.packed_picture, self.color) {
+            // Already SDR, and the matrix has to be the one of the samples.
+            (None, color) | (Some(_), color @ StreamColor::Sdr601 { .. }) => color,
+            (Some(_), color) => StreamColor::Sdr {
+                range: match color.description().full_range {
                     true => ColorRange::Full,
                     false => ColorRange::Limited,
                 },
             },
-            None => self.color,
         }
     }
 

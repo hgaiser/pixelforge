@@ -370,6 +370,10 @@ mod tests {
                 range: ColorRange::Full
             }
         );
+        let bt601 = StreamColor::Sdr601 {
+            range: ColorRange::Limited,
+        };
+        assert_eq!(packed.with_color(bt601).stream_color(), bt601);
     }
 
     #[test]
