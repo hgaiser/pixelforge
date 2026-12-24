@@ -26,6 +26,7 @@ pub enum Handoff {
     },
     /// The image's memory is imported, and written outside this device: by
     /// another process, another API or another Vulkan instance.
+    /// Create it in `UNDEFINED`; its pixels are kept.
     ///
     /// Each frame acquires the image from `VK_QUEUE_FAMILY_FOREIGN_EXT` (or
     /// `VK_QUEUE_FAMILY_EXTERNAL` without `VK_EXT_queue_family_foreign`), and
@@ -115,17 +116,7 @@ impl SourceImage {
                 final_layout: layout,
             },
             Handoff::External => {
-                let foreign = self.context.external().foreign_family();
-                SourceOwnership {
-                    old_layout: if self.uses.was_read() {
-                        vk::ImageLayout::GENERAL
-                    } else {
-                        vk::ImageLayout::UNDEFINED
-                    },
-                    acquire_from: Some(foreign),
-                    release_to: Some(foreign),
-                    final_layout: vk::ImageLayout::GENERAL,
-                }
+                SourceOwnership::external(self.context.external().foreign_family())
             }
         }
     }

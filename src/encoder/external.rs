@@ -288,17 +288,7 @@ impl DmaBufImage {
 
     /// The ownership transfers of the next frame that reads this image.
     pub(crate) fn ownership(&self) -> SourceOwnership {
-        let foreign = self.context.external().foreign_family();
-        SourceOwnership {
-            old_layout: if self.uses.was_read() {
-                vk::ImageLayout::GENERAL
-            } else {
-                vk::ImageLayout::UNDEFINED
-            },
-            acquire_from: Some(foreign),
-            release_to: Some(foreign),
-            final_layout: vk::ImageLayout::GENERAL,
-        }
+        SourceOwnership::external(self.context.external().foreign_family())
     }
 }
 

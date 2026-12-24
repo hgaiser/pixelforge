@@ -7,7 +7,6 @@
 //! family ownership transfers, which [`SourceOwnership`] describes.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use ash::vk;
 
@@ -32,6 +31,19 @@ pub(crate) struct SourceOwnership {
 }
 
 impl SourceOwnership {
+    /// A source written outside this device, by the queue family `foreign`.
+    ///
+    /// It is in `GENERAL` from the first frame on: from `UNDEFINED`, a driver
+    /// may discard the pixels, and RADV resets their compression (DCC).
+    pub(crate) fn external(foreign: u32) -> Self {
+        Self {
+            old_layout: vk::ImageLayout::GENERAL,
+            acquire_from: Some(foreign),
+            release_to: Some(foreign),
+            final_layout: vk::ImageLayout::GENERAL,
+        }
+    }
+
     /// The barrier that brings the source into `new_layout` for `family`,
     /// acquiring it first when another family owns it.
     pub(crate) fn acquire_barrier(
@@ -151,30 +163,14 @@ fn color_range() -> vk::ImageSubresourceRange {
 ///
 /// One point per timeline semaphore, so a source read by two encoders keeps
 /// the last read of each.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct Uses {
-    read: AtomicBool,
     points: Mutex<Vec<TimelinePoint>>,
 }
 
-impl Default for Uses {
-    fn default() -> Self {
-        Self {
-            read: AtomicBool::new(false),
-            points: Mutex::new(Vec::new()),
-        }
-    }
-}
-
 impl Uses {
-    /// Whether a frame has read the source yet.
-    pub(crate) fn was_read(&self) -> bool {
-        self.read.load(Ordering::Acquire)
-    }
-
     /// Note a frame that is done with the source at `released`.
     pub(crate) fn record(&self, released: TimelinePoint) {
-        self.read.store(true, Ordering::Release);
         let mut points = self.points.lock().unwrap_or_else(|p| p.into_inner());
         match points
             .iter_mut()
