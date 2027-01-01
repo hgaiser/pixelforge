@@ -261,14 +261,15 @@ The shader's colour spaces are [`ColorSpec`]s:
 
 The linear spaces cannot be a target, because a video file has no way to
 record that it holds linear light. Any other source can be converted to
-`Bt2020Pq` and `Bt2020Hlg`. Only `Srgb` can be converted to `Srgb` and `Bt601`; the others would need
-tone mapping or a gamma curve applied, which the shader does not do.
+`Bt2020Pq` and `Bt2020Hlg`, and, tone mapped when it is HDR, to `Srgb` and `Bt601`.
 [`Encoder::new`] rejects the combinations nothing can do.
 
 Encoding to HDR needs to know how bright the source's white is, since HDR
 carries real brightness values and SDR does not. Each space has a sensible
 default, see [`ColorSpec::reference_white_nits`], overridable with
-[`RgbSource::with_reference_white_nits`].
+[`RgbSource::with_reference_white_nits`]. Encoding HDR to SDR needs to know
+how bright the source gets: 1000 nits, or what
+[`RgbSource::with_peak_nits`] says. That becomes white (BT.2390).
 
 Supported input formats: BGRx, RGBx, BGRA, RGBA, ABGR2101010 (10-bit packed), RGBA16F (FP16).
 

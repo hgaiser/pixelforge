@@ -32,6 +32,9 @@ pub struct RgbSource {
     /// [`ColorSpec::reference_white_nits`]. Only used when encoding SDR
     /// content to HDR.
     pub reference_white_nits: Option<f32>,
+    /// The brightest light of an HDR source, in nits (1000 by default). Only
+    /// used when encoding HDR content to SDR, which tone maps it to white.
+    pub peak_nits: Option<f32>,
     /// The frames' size, when it is not the encoder's. The colour converter
     /// then scales each frame to fit the encoded picture, keeping its aspect
     /// ratio, with black bars where the shapes differ.
@@ -45,6 +48,7 @@ impl RgbSource {
             format,
             color,
             reference_white_nits: None,
+            peak_nits: None,
             size: None,
         }
     }
@@ -65,6 +69,13 @@ impl RgbSource {
     /// Override how bright the source's white is, in nits.
     pub fn with_reference_white_nits(mut self, nits: f32) -> Self {
         self.reference_white_nits = Some(nits);
+        self
+    }
+
+    /// Say how bright an HDR source gets, in nits, such as its mastering
+    /// display's peak.
+    pub fn with_peak_nits(mut self, nits: f32) -> Self {
+        self.peak_nits = Some(nits);
         self
     }
 }
@@ -301,6 +312,9 @@ fn shader_conversion(
         range,
     );
     converter.reference_white_nits = rgb.reference_white_nits;
+    if let Some(peak) = rgb.peak_nits {
+        converter.source_peak_nits = peak;
+    }
     converter.input_size = rgb.size;
     converter.packed_picture = config.packed_picture;
     if !converter.conversion_supported() {

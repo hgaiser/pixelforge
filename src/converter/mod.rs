@@ -99,6 +99,9 @@ impl ColorSpec {
     }
 }
 
+/// The brightest light of HDR content that does not say, in nits.
+pub(crate) const DEFAULT_PEAK_NITS: f32 = 1000.0;
+
 /// Luma and chroma quantization range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColorRange {
@@ -272,6 +275,9 @@ pub(crate) struct ColorConverterConfig {
     /// How bright the source's white is, in nits, overriding the source
     /// space's default. Only used when encoding to HDR.
     pub reference_white_nits: Option<f32>,
+    /// The brightest light of an HDR source in nits, which becomes white in
+    /// an SDR target.
+    pub source_peak_nits: f32,
     /// Whether the shader writes full or limited range.
     ///
     /// The stream has to say the same thing, which is what
@@ -299,6 +305,7 @@ impl ColorConverterConfig {
             target: target_color,
             range: color_range,
             reference_white_nits: None,
+            source_peak_nits: DEFAULT_PEAK_NITS,
             input_size: None,
             packed_picture: None,
         }
@@ -337,8 +344,7 @@ impl ColorConverterConfig {
 
     /// Whether the shader can get from this source to this target.
     ///
-    /// Anything that would need tone mapping or a forward gamma encode is not
-    /// implemented, and is rejected rather than silently passed through.
+    /// What is not implemented is rejected rather than silently passed through.
     pub(crate) fn conversion_supported(&self) -> bool {
         // Nothing renders to BT.601.
         if self.source == ColorSpec::Bt601 {
@@ -348,8 +354,8 @@ impl ColorConverterConfig {
             // Anything rendered can be converted to HDR; HLG only stays HLG.
             ColorSpec::Bt2020Pq => self.source != ColorSpec::Bt2020Hlg,
             ColorSpec::Bt2020Hlg => true,
-            // Converting to SDR would need tone mapping or a gamma curve.
-            ColorSpec::Srgb | ColorSpec::Bt601 => matches!(self.source, ColorSpec::Srgb),
+            // HDR is tone mapped to SDR.
+            ColorSpec::Srgb | ColorSpec::Bt601 => self.source != ColorSpec::Bt2020Hlg,
             // Cannot be encoded at all, see `ColorSpec::is_encodable`.
             ColorSpec::Bt709Linear | ColorSpec::Bt2020Linear => false,
         }
@@ -360,8 +366,7 @@ impl ColorConverterConfig {
         let reason = if !self.target.is_encodable() {
             "video cannot be encoded in a linear space, so it can only be a source"
         } else {
-            "converting to SDR would need tone mapping or a gamma curve applied, \
-             which the shader does not do"
+            "the shader does not decode this source"
         };
         PixelForgeError::InvalidInput(format!(
             "no conversion from {:?} to {:?}: {reason}",
@@ -901,7 +906,7 @@ impl ColorConverter {
             let (input_width, input_height) = self.config.input_extent();
             let (rect_x, rect_y, rect_width, rect_height) = self.config.content_rect();
             let (picture_width, picture_height) = self.config.picture_size();
-            let push_constants: [u32; 16] = [
+            let push_constants: [u32; 17] = [
                 self.config.width,
                 self.config.height,
                 self.config.input_format as u32,
@@ -918,6 +923,7 @@ impl ColorConverter {
                 rect_height,
                 picture_width,
                 picture_height,
+                self.config.source_peak_nits.to_bits(),
             ];
             let push_constants_bytes: &[u8] = std::slice::from_raw_parts(
                 push_constants.as_ptr() as *const u8,
@@ -1407,7 +1413,7 @@ mod tests {
     }
 
     #[test]
-    fn bt601_is_only_a_target_and_only_for_srgb() {
+    fn bt601_is_only_a_target() {
         let sdr = config_from(ColorSpec::Srgb, ColorSpec::Bt601, ColorRange::Limited);
         assert!(sdr.conversion_supported());
         let description = sdr.color_description().expect("BT.601 is encodable");
@@ -1416,7 +1422,7 @@ mod tests {
 
         for source in [ColorSpec::Bt709Linear, ColorSpec::Bt2020Pq] {
             let config = config_from(source, ColorSpec::Bt601, ColorRange::Limited);
-            assert!(!config.conversion_supported(), "{source:?}");
+            assert!(config.conversion_supported(), "{source:?}");
         }
         for target in [ColorSpec::Srgb, ColorSpec::Bt601, ColorSpec::Bt2020Pq] {
             let config = config_from(ColorSpec::Bt601, target, ColorRange::Limited);
@@ -1479,9 +1485,7 @@ mod tests {
     }
 
     #[test]
-    fn only_srgb_can_reach_sdr() {
-        // Everything else would need a forward gamma encode or tone mapping,
-        // and the shader does neither. Rejected beats silently passed through.
+    fn rendered_spaces_reach_sdr() {
         let ok = config_from(ColorSpec::Srgb, ColorSpec::Srgb, ColorRange::Limited);
         assert!(ok.conversion_supported());
 
@@ -1491,7 +1495,7 @@ mod tests {
             ColorSpec::Bt2020Pq,
         ] {
             let config = config_from(source, ColorSpec::Srgb, ColorRange::Limited);
-            assert!(!config.conversion_supported(), "{source:?}");
+            assert!(config.conversion_supported(), "{source:?}");
         }
     }
 

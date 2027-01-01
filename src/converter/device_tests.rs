@@ -122,6 +122,64 @@ fn nits_to_hlg(nits: [f32; 3]) -> [f32; 3] {
     })
 }
 
+/// Light in nits to an SDR signal whose white is 203 nits.
+fn hdr_to_sdr(nits: [f32; 3], bt2020: bool) -> [f32; 3] {
+    let [r, g, b] = nits;
+    let nits = if bt2020 {
+        [
+            1.6605 * r - 0.5876 * g - 0.0728 * b,
+            -0.1246 * r + 1.1329 * g - 0.0083 * b,
+            -0.0182 * r - 0.1006 * g + 1.1187 * b,
+        ]
+    } else {
+        nits
+    };
+    let nits = nits.map(|n| n.max(0.0));
+    let peak = nits.iter().fold(0f32, |a, b| a.max(*b));
+    let scale = if peak > 0.0 {
+        tone_map(peak, 1000.0) / peak
+    } else {
+        0.0
+    };
+    nits.map(|n| {
+        let l = n * scale / 203.0;
+        if l <= 0.0031308 {
+            l * 12.92
+        } else {
+            1.055 * l.powf(1.0 / 2.4) - 0.055
+        }
+    })
+}
+
+/// The BT.2390 EETF from a source that peaks at `source` nits to SDR white.
+fn tone_map(nits: f32, source: f32) -> f32 {
+    let pq = |nits: f32| linear_to_pq(nits / 10000.0);
+    let e = (pq(nits) / pq(source)).min(1.0);
+    let white = pq(203.0) / pq(source);
+    let knee = 1.5 * white - 0.5;
+    if e <= knee {
+        return nits;
+    }
+    let t = (e - knee) / (1.0 - knee);
+    let mapped = (2.0 * t.powi(3) - 3.0 * t.powi(2) + 1.0) * knee
+        + (t.powi(3) - 2.0 * t.powi(2) + t) * (1.0 - knee)
+        + (-2.0 * t.powi(3) + 3.0 * t.powi(2)) * white;
+    pq_to_linear(mapped * pq(source)) * 10000.0
+}
+
+#[test]
+fn tone_mapping_keeps_the_dark_and_brings_the_peak_to_white() {
+    assert_eq!(tone_map(50.0, 1000.0), 50.0);
+    assert!((tone_map(1000.0, 1000.0) - 203.0).abs() < 0.5);
+    let mut last = 0.0;
+    for nits in 1..=1000 {
+        let mapped = tone_map(nits as f32, 1000.0);
+        // The curve is flat at the peak, so leave room for rounding.
+        assert!(mapped > last - 0.01, "{nits} nits: {mapped} after {last}");
+        last = mapped;
+    }
+}
+
 #[test]
 fn the_hlg_model_meets_bt2408() {
     // HDR reference white sits at 75% of the signal, the display peak at 100%.
@@ -177,6 +235,13 @@ fn expected_code(
             v.map(|l| l * white)
         };
         v = nits_to_hlg(nits);
+    }
+    if matches!(target, ColorSpec::Srgb | ColorSpec::Bt601) && source != ColorSpec::Srgb {
+        let nits = match source.reference_white_nits() {
+            Some(white) => v.map(|l| l * white),
+            None => v.map(|n| pq_to_linear(n) * 10000.0),
+        };
+        v = hdr_to_sdr(nits, source != ColorSpec::Bt709Linear);
     }
     let y = if matches!(target, ColorSpec::Bt2020Pq | ColorSpec::Bt2020Hlg) {
         0.2627f32 * v[0] + 0.6780f32 * v[1] + 0.0593f32 * v[2]
@@ -569,6 +634,10 @@ fn every_conversion_matches_the_model() -> Result<(), Box<dyn std::error::Error>
     let supported = [
         (ColorSpec::Srgb, ColorSpec::Srgb),
         (ColorSpec::Srgb, ColorSpec::Bt601),
+        (ColorSpec::Bt709Linear, ColorSpec::Srgb),
+        (ColorSpec::Bt2020Linear, ColorSpec::Srgb),
+        (ColorSpec::Bt2020Pq, ColorSpec::Srgb),
+        (ColorSpec::Bt2020Pq, ColorSpec::Bt601),
         (ColorSpec::Srgb, ColorSpec::Bt2020Pq),
         (ColorSpec::Bt709Linear, ColorSpec::Bt2020Pq),
         (ColorSpec::Bt2020Linear, ColorSpec::Bt2020Pq),
@@ -641,11 +710,6 @@ fn unsupported_conversions_are_refused() -> Result<(), Box<dyn std::error::Error
     let context = context()?;
 
     let refused = [
-        // Converting to SDR: would need a gamma curve, or tone mapping.
-        (ColorSpec::Bt709Linear, ColorSpec::Srgb),
-        (ColorSpec::Bt2020Linear, ColorSpec::Srgb),
-        (ColorSpec::Bt2020Pq, ColorSpec::Srgb),
-        (ColorSpec::Bt2020Pq, ColorSpec::Bt601),
         // Video cannot be encoded in a linear space.
         (ColorSpec::Srgb, ColorSpec::Bt709Linear),
         (ColorSpec::Srgb, ColorSpec::Bt2020Linear),

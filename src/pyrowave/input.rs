@@ -75,6 +75,9 @@ pub(crate) fn converter_config(config: &PyroWaveConfig) -> Result<Option<ColorCo
         range,
     );
     converter.reference_white_nits = rgb.reference_white_nits;
+    if let Some(peak) = rgb.peak_nits {
+        converter.source_peak_nits = peak;
+    }
     converter.input_size = rgb.size;
     if !converter.conversion_supported() {
         return Err(converter.unsupported_conversion());
@@ -338,11 +341,12 @@ mod tests {
             ..PyroWaveColor::SDR
         });
         assert!(converter_config(&mixed).is_err());
-        // SDR to SDR only: the converter does no tone mapping.
+        // HDR is tone mapped to SDR.
         let linear = PyroWaveConfig::new(64, 64, PyroWaveChroma::Yuv420).with_source(Source::Rgb(
             RgbSource::new(RgbFormat::RGBA16F, ColorSpec::Bt709Linear),
         ));
-        assert!(converter_config(&linear).is_err());
+        let config = converter_config(&linear).unwrap().unwrap();
+        assert_eq!(config.target, ColorSpec::Srgb);
     }
 
     #[test]
