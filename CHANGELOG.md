@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.19.0] - 01-01-2027
+
+### Added
+
+- Tone map HDR10 and linear sources to SDR (BT.2390), for encoding HDR content in an SDR stream. `RgbSource::with_peak_nits` says how bright the content gets; the default is 1000 nits.
+
+### Changed
+
+- `RgbSource` and `ColorConverterConfig` have a new public field each, `peak_nits` and `source_peak_nits`. Code that builds them with a struct literal must set it.
+
 ## [0.18.1] - 24-12-2026
 
 ### Fixed
